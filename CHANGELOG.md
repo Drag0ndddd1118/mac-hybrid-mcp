@@ -4,6 +4,24 @@ English | [简体中文](CHANGELOG_ZH.md)
 
 All notable changes to `mac-hybrid-mcp` will be documented in this file. See [README.md](README.md) for installation and quick start.
 
+## v1.2.0 (2026-12-14) - Zero-Click New-Task Continuation & Hot-Path Speed Upgrade
+
+### Seamless Task Termination vs. Manual Pause
+- **Zero-Click New-Task Continuation**: Decoupled **Stop/Cancel Current Task** (`stop_current_tasks` / `source="task_stopped"`) from manual local pause (`⌃⌥Space` / `source="local"`). Clicking **Stop Task** immediately aborts in-flight calls and drains residual parallel RPCs from the terminated turn for `1.5s`, then automatically unlocks so subsequent AI instructions execute without requiring a manual Resume click (`new_task=true` and `resume_if_paused=true` unlock in `0ms`).
+- **Pre-Guard `resume_if_paused` Execution**: Fixed `@guarded` ordering in `mac_fast_action` so `resume_if_paused=true` evaluates before guard rejection while preserving本机 `source="local"` protection against unauthorized remote overrides.
+
+### 5x–25x Hot-Path Latency Optimizations
+- **Pure-RAM `CGWindowListCreateImage` Fast-Path**: Captures narrow (`<320px`), background, and busy-app windows directly from `WindowServer` backing textures (`~58ms` vs `3.2s–10.4s` synchronous AX/menu-bar unpark stalls, zero focus theft), with `<1ms` stale-window failover without spawning `/usr/sbin/screencapture`.
+- **Pre-OCR `<=1600px` Retina Downscale & Zero-Copy Buffers**: Downscales oversized Retina buffers before neural Vision OCR, removes `22MB` `rgba.tobytes()` copy in `CGDataProvider`, lazy-subsamples `rgb[::8, ::8].std()` only when `ocr_count == 0`, and deduplicates `list_visible_windows` & TCC preflight checks.
+- **1-Roundtrip `post_state.interactive_elements` Preview**: Attaches up to 16 interactive native AX controls (`role`, `title`, `x`, `y`) directly inside `mac_fast_action`'s `post_state` (`~5ms`, zero OCR wait) alongside `0ms` already-frontmost AX short-circuit and `40ms` visual settle polling.
+
+## v1.1.0 (2026-12-14) - WeChat & Embedded WebView Smooth UX Upgrade
+
+- **Sticky Global Exclusive Hold**: Preserves smooth foreground lease across LLM thinking gaps for custom-drawn IM/desktop apps (WeChat, WeCom, DingTalk, etc.) until `release_control=true`.
+- **Smooth Pixel-Burst WebView Scrolling & Subwindow Targeting**: Upgraded `scroll` to multi-tick `kCGScrollEventUnitPixel` events and automatic content-body targeting on active subwindows (e.g., WeChat Search / Article WebViews).
+- **Forgiving Key & Action Aliases**: Case/separator-insensitive paging & navigation keys (`Page Down`, `PgUp`, `Home`, `End`, arrow keys, `Forward Delete`) and action synonyms (`press_key`, `scroll_down`, `tap_text`, `hover`).
+- **Uncropped Default Post-Action Captures & 2-Stage Async Render Settle**: Defaulted `diff_screenshot=false` with a `<28%` top-strip anti-sliver guard and two-stage async list render settle detection.
+
 ## v1.0.0 (2026-12-13) - Initial Open-Source Release
 
 ### Core Architecture & 13-Tool Micro-Kernel
