@@ -124,3 +124,8 @@ MCP_EXTRA_BROWSE_ROOTS=studio_nas=/Volumes/StudioNAS/Projects,shared_docs=~/Shar
 MCP_APP_ALIASES=internal_im|Acme Messenger|com.example.messenger;design_tool|Studio Canvas|com.example.canvas
 MCP_DEFAULT_COLLAB_APP=Discord
 ```
+
+## Sticky Foreground Exclusive & WebView UX (v1.1.0)
+
+- `MCP_STICKY_EXCLUSIVE_SEC` (default `35.0`): Holds global visual exclusive mode across LLM thinking gaps for foreground-dependent multi-window apps (WeChat, WeCom, Feishu, DingTalk, QQ) or when `keep_exclusive=true` / `hold_exclusive_sec` is passed to `mac_fast_action`, avoiding repeated exclusive/background state flicker until `release_control=true`.
+- `MCP_STICKY_EXCLUSIVE_APPS` (optional comma-separated list): Additional app names or bundle IDs that should automatically enable sticky global exclusive hold.

@@ -984,13 +984,15 @@ class MacVisionEngine:
                 if crop_box is not None:
                     x1, y1, x2, y2 = crop_box
                     full_ph, full_pw = rgb.shape[:2]
-                    tls_lsz0 = getattr(getattr(self, "_tls", None), "last_logical_size", None)
-                    rx_sc = (float(tls_lsz0[0]) / float(max(1, full_pw))) if tls_lsz0 else 1.0
-                    ry_sc = (float(tls_lsz0[1]) / float(max(1, full_ph))) if tls_lsz0 else 1.0
-                    rgb = rgb[y1:y2, x1:x2]
-                    crop_offset = (int(round(origin[0] + x1 * rx_sc)), int(round(origin[1] + y1 * ry_sc)))
-                    if tls_lsz0 and hasattr(self, "_tls"):
-                        self._tls.last_logical_size = (max(1, int(round((x2 - x1) * rx_sc))), max(1, int(round((y2 - y1) * ry_sc))))
+                    # 防窄条截断保护：若局部变化仅占屏幕高度 < 28%（如顶部标签栏/筛选条高亮），回退保留完整视口以免截丢下方列表
+                    if (y2 - y1) >= int(0.28 * full_ph):
+                        tls_lsz0 = getattr(getattr(self, "_tls", None), "last_logical_size", None)
+                        rx_sc = (float(tls_lsz0[0]) / float(max(1, full_pw))) if tls_lsz0 else 1.0
+                        ry_sc = (float(tls_lsz0[1]) / float(max(1, full_ph))) if tls_lsz0 else 1.0
+                        rgb = rgb[y1:y2, x1:x2]
+                        crop_offset = (int(round(origin[0] + x1 * rx_sc)), int(round(origin[1] + y1 * ry_sc)))
+                        if tls_lsz0 and hasattr(self, "_tls"):
+                            self._tls.last_logical_size = (max(1, int(round((x2 - x1) * rx_sc))), max(1, int(round((y2 - y1) * ry_sc))))
 
         phys_h, phys_w = rgb.shape[:2]
         tls_lsz = getattr(getattr(self, "_tls", None), "last_logical_size", None)

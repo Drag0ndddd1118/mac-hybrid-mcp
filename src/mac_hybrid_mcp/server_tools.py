@@ -20,6 +20,7 @@ from PIL import Image as PILImage
 from . import __version__
 from .fast_json import fast_dumps
 from .macos import FAIL_CLOSED_GROUNDING_CONTRACT
+from .macos.action_norm import should_hold_sticky_global_exclusive
 from .pipeline import format_pipeline_output
 from .presence import ExecutionMode, HumanYieldInterrupt
 from .security import SecurityViolationError
@@ -208,6 +209,11 @@ def register_mcp_tools(
             with self.multi_agent.begin_tool_call(eff_sid, "list_mac_windows_and_ui", target_app=app_name), bind_session_id(eff_sid):
                 wins = self.gui.list_visible_windows(preserve_z_order=True)
                 res: dict[str, Any] = {"mode": str(self.presence.current_mode()), "count": len(wins), "windows": wins}
+                if self.presence.is_visual_exclusive_active():
+                    self.presence.extend_visual_exclusive_if_active(
+                        app_name=app_name,
+                        lease_sec=max(20.0, float(getattr(self.config, "sticky_exclusive_sec", 35.0))),
+                    )
                 if app_name:
                     ui_data = self.gui.collect_ui_with_ocr_fallback(app_name, auto_ocr_fallback=auto_ocr_fallback)
                     res["ui"] = ui_data
@@ -279,7 +285,12 @@ def register_mcp_tools(
                         )
                         self.multi_agent.touch_session(eff_sid, target_app=w_app, window_id=int(window_id))
                 if self.presence.is_visual_exclusive_active():
-                    self.presence.extend_visual_exclusive_if_active(app_name=w_app or annotate_app or "")
+                    self.presence.extend_visual_exclusive_if_active(
+                        app_name=w_app or annotate_app or "",
+                        lease_sec=max(20.0, float(getattr(self.config, "sticky_exclusive_sec", 35.0))),
+                    )
+                if hasattr(self.gui, "settle_pending_visual_transition"):
+                    self.gui.settle_pending_visual_transition(window_id=window_id)
                 snap = self.gui.capture_for_llm(
                     window_id=window_id,
                     region=reg_tuple,
@@ -377,8 +388,11 @@ def register_mcp_tools(
     def mac_fast_action(
         actions: list[dict],
         return_screenshot: bool = False,
-        diff_screenshot: bool = True,
+        diff_screenshot: bool = False,
         include_post_state: bool = True,
+        settle_ms: int | None = None,
+        keep_exclusive: bool | None = None,
+        hold_exclusive_sec: float | None = None,
         task_space: str = "",
         hold_lease_sec: float | None = None,
         release_control: bool = False,
@@ -386,7 +400,7 @@ def register_mcp_tools(
         restore_previous_app: bool = True,
         resume_if_paused: bool = False,
     ):
-        """人机共存双模式批量 Mac 原生动作。"""
+        """人机共存双模式批量 Mac 原生动作（微信/企微等默认跨轮次粘性保持全局独占防闪烁，后续仍需前台独占也可传 keep_exclusive=true，完工传 release_control=true 交还控制）。"""
         eff_sid = resolve_effective_session_id(task_space)
         if resume_if_paused and (self.presence.is_manual_paused() or self.presence.is_window_takeover_active()):
             allow_remote_res = (self.config.transport == "stdio") or bool(getattr(self.config, "allow_remote_resume", False))
@@ -406,6 +420,9 @@ def register_mcp_tools(
             elif hasattr(self.browser, "_cdp") and hasattr(self.browser._cdp, "set_takeover_state"):
                 self.browser._cdp.set_takeover_state(False)
         first_app = next((str(a.get("app") or a.get("app_name") or "") for a in actions if (a.get("app") or a.get("app_name"))), "")
+        last_exec_app = first_app
+        stick_excl, stick_sec = False, 0.0
+        payload_out: dict[str, Any] = {}
         try:
             with self.multi_agent.begin_tool_call(eff_sid, "mac_fast_action", target_app=first_app), self.presence.prevent_idle_sleep_scope():
                 with bind_session_id(eff_sid):
@@ -447,12 +464,26 @@ def register_mcp_tools(
                         ok = all(r.get("ok", False) for r in res)
                         self.audit.record("mac_fast_action", str(self.presence.current_mode()), ok, {"action_count": len(actions), "session_id": eff_sid})
                         payload_out: dict[str, Any] = {"mode": str(self.presence.current_mode()), "session_id": eff_sid, "actions": res}
+                        if return_screenshot and hasattr(self.gui, "settle_pending_visual_transition"):
+                            settle_info = self.gui.settle_pending_visual_transition(settle_ms=settle_ms)
+                            if settle_info and settle_info.get("waited_ms", 0) > 0:
+                                payload_out["render_settle"] = settle_info
                         if include_post_state:
                             payload_out["post_state"] = self.gui.get_post_action_summary()
                         snap = (
                             self.gui.capture_for_llm(diff_only=diff_screenshot, include_ocr=True, session_id=eff_sid)
                             if return_screenshot
                             else None
+                        )
+                        last_exec_app = next(
+                            (str(r.get("app") or "") for r in reversed(res) if r.get("app")),
+                            "",
+                        ) or (real_pre_app if pre_excl else "") or first_app
+                        stick_excl, stick_sec = should_hold_sticky_global_exclusive(
+                            last_exec_app,
+                            keep_exclusive=keep_exclusive,
+                            hold_exclusive_sec=hold_exclusive_sec,
+                            default_sticky_sec=float(getattr(self.config, "sticky_exclusive_sec", 35.0)),
                         )
                     finally:
                         should_restore = bool(restore_previous_app) and (not bool(keep_target_frontmost))
@@ -461,6 +492,22 @@ def register_mcp_tools(
                             self.gui._pending_restore_front_pid = None
                         if release_control:
                             self._release_session_control(eff_sid, should_restore=should_restore)
+                        elif (
+                            self.presence.is_visual_exclusive_active()
+                            and self.presence.get_forced_mode() != ExecutionMode.EXCLUSIVE_FOREGROUND
+                            and stick_excl
+                            and stick_sec > 0.0
+                        ):
+                            self.presence.extend_visual_exclusive_if_active(
+                                app_name=last_exec_app,
+                                lease_sec=stick_sec,
+                            )
+                            payload_out["exclusive_hold_sec"] = round(stick_sec, 1)
+                            if self.hud.enabled:
+                                self.hud.show_exclusive(
+                                    target=last_exec_app,
+                                    subtitle="独占保持中 · 思考下一步",
+                                )
                         elif (
                             self.presence.is_visual_exclusive_active()
                             and self.presence.get_forced_mode() != ExecutionMode.EXCLUSIVE_FOREGROUND
@@ -765,7 +812,7 @@ def register_mcp_tools(
         steps: list[dict],
         args: dict | None = None,
         final_screenshot: bool = False,
-        diff_screenshot: bool = True,
+        diff_screenshot: bool = False,
         task_space: str = "",
         result_mode: str = "compact",
     ):
@@ -782,6 +829,8 @@ def register_mcp_tools(
                     out = format_pipeline_output(out, result_mode)
                     if not final_screenshot:
                         return fast_dumps(out, indent=result_mode == "full")
+                    if hasattr(self.gui, "settle_pending_visual_transition"):
+                        self.gui.settle_pending_visual_transition()
                     snap = self.gui.capture_for_llm(diff_only=diff_screenshot, include_ocr=True, session_id=eff_sid)
             if snap.get("unchanged"):
                 out["screen_unchanged"] = True

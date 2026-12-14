@@ -216,7 +216,19 @@ class SecurityGateway:
         self.check_app_inspection_allowed(app_name)
 
     def check_hotkey_allowed(self, keys: Iterable[str]) -> None:
-        key_set = frozenset(str(k).strip().lower() for k in keys if str(k).strip())
+        alias_map = {
+            "cmd": "command", "super": "command", "meta": "command", "win": "command", "⌘": "command",
+            "opt": "option", "alt": "option", "⌥": "option",
+            "ctrl": "control", "ctl": "control", "⌃": "control",
+            "⇧": "shift", "esc": "escape", "spacebar": "space",
+        }
+        norm_set: set[str] = set()
+        for raw in keys:
+            for part in (str(raw).split("+") if ("+" in str(raw) and len(str(raw).strip()) > 1) else [str(raw)]):
+                tok = part.strip().lower()
+                if tok:
+                    norm_set.add(alias_map.get(tok, tok))
+        key_set = frozenset(norm_set)
         self.check_mutation_allowed(f"hotkey {'+'.join(sorted(key_set))}")
         if self.profile == "unrestricted":
             return

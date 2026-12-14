@@ -11,13 +11,15 @@ from __future__ import annotations
 
 import math
 import random
+import re
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from ..presence import PresenceCoordinator
 from ..security import SecurityGateway
+from .action_norm import split_scroll_burst_steps
 
 MAC_KEYCODES: dict[str, int] = {
     "a": 0x00, "s": 0x01, "d": 0x02, "f": 0x03, "h": 0x04, "g": 0x05, "z": 0x06, "x": 0x07,
@@ -30,9 +32,41 @@ MAC_KEYCODES: dict[str, int] = {
     "delete": 0x33, "backspace": 0x33, "escape": 0x35, "esc": 0x35, "capslock": 0x39, "clear": 0x47,
     "f1": 0x7A, "f2": 0x78, "f3": 0x63, "f4": 0x76, "f5": 0x60, "f6": 0x61, "f7": 0x62,
     "f8": 0x64, "f9": 0x65, "f10": 0x6D, "f11": 0x67, "f12": 0x6F,
+    "f13": 0x69, "f14": 0x6B, "f15": 0x71, "f16": 0x6A, "f17": 0x40, "f18": 0x4F, "f19": 0x50, "f20": 0x5A,
     "help": 0x72, "home": 0x73, "pageup": 0x74, "pgup": 0x74, "forwarddelete": 0x75, "del": 0x75,
     "end": 0x77, "pagedown": 0x79, "pgdn": 0x79,
     "left": 0x7B, "right": 0x7C, "down": 0x7D, "up": 0x7E,
+}
+
+MODIFIER_CANONICAL_MAP: dict[str, str] = {
+    "command": "command", "cmd": "command", "super": "command", "meta": "command", "win": "command", "⌘": "command",
+    "shift": "shift", "⇧": "shift",
+    "option": "option", "opt": "option", "alt": "option", "⌥": "option",
+    "control": "control", "ctrl": "control", "ctl": "control", "⌃": "control",
+    "fn": "fn", "function": "fn",
+}
+
+KEY_SYNONYM_MAP: dict[str, str] = {
+    "pagedown": "pagedown", "pgdn": "pagedown", "pgdown": "pagedown", "next": "pagedown", "下一页": "pagedown",
+    "pageup": "pageup", "pgup": "pageup", "prior": "pageup", "上一页": "pageup",
+    "home": "home", "end": "end",
+    "up": "up", "arrowup": "up", "uparrow": "up", "向上": "up",
+    "down": "down", "arrowdown": "down", "downarrow": "down", "向下": "down",
+    "left": "left", "arrowleft": "left", "leftarrow": "left", "向左": "left",
+    "right": "right", "arrowright": "right", "rightarrow": "right", "向右": "right",
+    "return": "return", "enter": "enter", "cr": "return", "回车": "return",
+    "numpadenter": "numpad_enter", "kpenter": "numpad_enter",
+    "space": "space", "spacebar": "space", "空格": "space",
+    "tab": "tab",
+    "backspace": "backspace", "delete": "delete", "bksp": "backspace", "退格": "backspace",
+    "forwarddelete": "forwarddelete", "del": "del", "fwddel": "forwarddelete", "deleteforward": "forwarddelete",
+    "escape": "escape", "esc": "escape",
+    "capslock": "capslock", "caps": "capslock",
+    "slash": "/", "backslash": "\\", "comma": ",", "period": ".", "dot": ".",
+    "semicolon": ";", "quote": "'", "apostrophe": "'", "backtick": "`", "grave": "`",
+    "minus": "-", "hyphen": "-", "dash": "-", "equal": "=", "equals": "=",
+    "leftbracket": "[", "lbracket": "[", "openbracket": "[",
+    "rightbracket": "]", "rbracket": "]", "closebracket": "]",
 }
 
 SHIFTED_KEY_ALIASES: dict[str, str] = {
@@ -70,24 +104,65 @@ def filter_pasteboard_item_types(
     }
 
 
+def normalize_key_token(raw: str) -> str:
+    """将大小写、空格、下划线或连字符分隔的按键别名（如 'Page Down' / 'page_down' / 'ArrowDown' / 'opt'）统一为标准键名。"""
+    s_raw = str(raw)
+    if s_raw == " ":
+        return "space"
+    s = s_raw.strip().lower()
+    if not s:
+        return ""
+    if s in MODIFIER_CANONICAL_MAP:
+        return MODIFIER_CANONICAL_MAP[s]
+    if len(s) == 1:
+        return s
+    compact = re.sub(r"[\s_\-]+", "", s)
+    if compact in MODIFIER_CANONICAL_MAP:
+        return MODIFIER_CANONICAL_MAP[compact]
+    if compact in KEY_SYNONYM_MAP:
+        return KEY_SYNONYM_MAP[compact]
+    if compact in MAC_KEYCODES:
+        return compact
+    return s
+
+
+def canonicalize_hotkey_tokens(keys: Iterable[str]) -> list[str]:
+    out: list[str] = []
+    for raw in keys:
+        s = str(raw)
+        parts = [p for p in s.split("+") if p.strip()] if ("+" in s and len(s.strip()) > 1) else [s]
+        for part in parts:
+            tok = normalize_key_token(part)
+            if tok:
+                out.append(tok)
+    return out
+
+
 def resolve_hotkey_codes_and_shift(keys: list[str]) -> tuple[list[int], bool]:
-    mod_names = {"command", "cmd", "super", "shift", "option", "alt", "control", "ctrl", "fn"}
     codes: list[int] = []
     implied_shift = False
+    mod_values = set(MODIFIER_CANONICAL_MAP.values())
     for raw in keys:
-        k = str(raw).strip().lower()
-        if k in mod_names:
-            if k == "shift":
+        parts = [p for p in str(raw).split("+") if p.strip()] if ("+" in str(raw) and len(str(raw).strip()) > 1) else [str(raw)]
+        for part in parts:
+            k = normalize_key_token(part)
+            if not k:
+                continue
+            if k in mod_values:
+                if k == "shift":
+                    implied_shift = True
+                continue
+            if k in SHIFTED_KEY_ALIASES:
+                base_k = SHIFTED_KEY_ALIASES[k]
+                codes.append(MAC_KEYCODES[base_k])
                 implied_shift = True
-            continue
-        if k in SHIFTED_KEY_ALIASES:
-            base_k = SHIFTED_KEY_ALIASES[k]
-            codes.append(MAC_KEYCODES[base_k])
-            implied_shift = True
-        elif k in MAC_KEYCODES:
-            codes.append(MAC_KEYCODES[k])
-        else:
-            raise ValueError(f"不支持的键名：{raw!r}")
+            elif k in MAC_KEYCODES:
+                codes.append(MAC_KEYCODES[k])
+            else:
+                raise ValueError(
+                    f"不支持的键名：{raw!r}（支持 a-z, 0-9, F1-F20, Return/Enter, Tab, Space, Escape, Backspace, "
+                    "ForwardDelete, PageUp/PageDown, Home/End, Up/Down/Left/Right 及 Command/Option/Control/Shift）"
+                )
     return codes, implied_shift
 
 
@@ -416,50 +491,108 @@ class MacInputController:
             _do()
         return "foreground_humanized_bezier" if use_human else "foreground_direct"
 
-    def scroll(self, amount: int, at_xy: tuple[float, float] | None = None, hud: Any = None) -> None:
+    def move(self, x: float, y: float, hud: Any = None) -> str:
         import contextlib
         import Quartz
 
         self.presence.require_available()
-        self.security.check_mutation_allowed(f"scroll {amount}")
+        self.security.check_mutation_allowed(f"mouse move ({x}, {y})")
+        fx, fy = float(x), float(y)
+        self._failsafe(fx, fy)
         src = self.presence.get_mcp_event_source()
         passthrough_cm = hud.synthetic_passthrough_scope() if hud is not None else contextlib.nullcontext()
         with passthrough_cm:
+            self.presence.mark_synthetic_event((fx, fy))
+            mv = Quartz.CGEventCreateMouseEvent(src, Quartz.kCGEventMouseMoved, (fx, fy), Quartz.kCGMouseButtonLeft)
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, mv)
+            time.sleep(0.008)
+        return "moved"
+
+    def scroll(
+        self,
+        amount: int = 0,
+        at_xy: tuple[float, float] | None = None,
+        hud: Any = None,
+        *,
+        dy_px: int | None = None,
+        dx_px: int = 0,
+        target_pid: int | None = None,
+        force_foreground: bool = False,
+    ) -> dict[str, Any]:
+        import contextlib
+        import Quartz
+
+        self.presence.require_available()
+        if dy_px is not None:
+            eff_dy_px = int(dy_px)
+        elif abs(int(amount)) <= 35:
+            eff_dy_px = int(amount) * 84
+            if abs(int(amount)) >= 2 and 0 < abs(eff_dy_px) < 160:
+                eff_dy_px = 160 if eff_dy_px > 0 else -160
+        else:
+            eff_dy_px = int(amount)
+        eff_dx_px = int(dx_px)
+        self.security.check_mutation_allowed(f"scroll dy_px={eff_dy_px} dx_px={eff_dx_px}")
+
+        src = self.presence.get_mcp_event_source()
+        unit_pixel = getattr(Quartz, "kCGScrollEventUnitPixel", getattr(Quartz, "kCGScrollEventUnitLine", 0))
+        burst = split_scroll_burst_steps(eff_dy_px, eff_dx_px)
+        in_coop = self.presence.is_user_active() and (not force_foreground) and (not self.presence.is_visual_exclusive_active())
+        passthrough_cm = hud.synthetic_passthrough_scope() if hud is not None else contextlib.nullcontext()
+
+        def _post_burst() -> None:
             if at_xy is not None:
-                with self.presence.opportunistic_micro_slice(activate_app=False):
-                    self.presence.mark_synthetic_event(at_xy)
-                    mv = Quartz.CGEventCreateMouseEvent(src, Quartz.kCGEventMouseMoved, (float(at_xy[0]), float(at_xy[1])), Quartz.kCGMouseButtonLeft)
-                    Quartz.CGEventPost(Quartz.kCGHIDEventTap, mv)
-                    ev = Quartz.CGEventCreateScrollWheelEvent(src, Quartz.kCGScrollEventUnitLine, 1, int(amount))
-                    Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
-            else:
-                self.presence.mark_synthetic_event()
-                ev = Quartz.CGEventCreateScrollWheelEvent(src, Quartz.kCGScrollEventUnitLine, 1, int(amount))
+                px, py = float(at_xy[0]), float(at_xy[1])
+                self._failsafe(px, py)
+                self.presence.mark_synthetic_event((px, py))
+                mv = Quartz.CGEventCreateMouseEvent(src, Quartz.kCGEventMouseMoved, (px, py), Quartz.kCGMouseButtonLeft)
+                Quartz.CGEventPost(Quartz.kCGHIDEventTap, mv)
+                time.sleep(0.012)
+            for idx, (sy, sx) in enumerate(burst):
+                self.presence.require_available()
+                if at_xy is not None:
+                    self.presence.mark_synthetic_event((float(at_xy[0]), float(at_xy[1])))
+                else:
+                    self.presence.mark_synthetic_event()
+                if sx != 0:
+                    ev = Quartz.CGEventCreateScrollWheelEvent(src, unit_pixel, 2, int(sy), int(sx))
+                else:
+                    ev = Quartz.CGEventCreateScrollWheelEvent(src, unit_pixel, 1, int(sy))
                 Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+                if idx + 1 < len(burst):
+                    time.sleep(0.0045)
+            if burst:
+                time.sleep(0.016)
+
+        with passthrough_cm:
+            if not in_coop and target_pid:
+                self._ensure_pid_frontmost(target_pid)
+            if in_coop and at_xy is not None:
+                with self.presence.opportunistic_micro_slice(target_pid=target_pid, activate_app=bool(target_pid and force_foreground)):
+                    _post_burst()
+            else:
+                _post_burst()
+        return {"dy_px": eff_dy_px, "dx_px": eff_dx_px, "ticks": len(burst)}
 
     def hotkey(self, keys: list[str], pid: int | None = None, humanize: bool | None = None) -> None:
         import Quartz
 
         self.presence.require_available()
-        self.security.check_hotkey_allowed(keys)
+        canon_keys = canonicalize_hotkey_tokens(keys)
+        self.security.check_hotkey_allowed(canon_keys or keys)
         use_human = self.human_jitter if humanize is None else bool(humanize)
         mod_map = {
             "command": Quartz.kCGEventFlagMaskCommand,
-            "cmd": Quartz.kCGEventFlagMaskCommand,
-            "super": Quartz.kCGEventFlagMaskCommand,
             "shift": Quartz.kCGEventFlagMaskShift,
             "option": Quartz.kCGEventFlagMaskAlternate,
-            "alt": Quartz.kCGEventFlagMaskAlternate,
             "control": Quartz.kCGEventFlagMaskControl,
-            "ctrl": Quartz.kCGEventFlagMaskControl,
             "fn": Quartz.kCGEventFlagMaskSecondaryFn,
         }
         flags = 0
-        for raw in keys:
-            k = str(raw).strip().lower()
+        for k in canon_keys:
             if k in mod_map:
                 flags |= mod_map[k]
-        main_keys, implied_shift = resolve_hotkey_codes_and_shift(keys)
+        main_keys, implied_shift = resolve_hotkey_codes_and_shift(canon_keys)
         if implied_shift:
             flags |= Quartz.kCGEventFlagMaskShift
 

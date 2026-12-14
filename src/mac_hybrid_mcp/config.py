@@ -172,6 +172,7 @@ class AppConfig:
     micro_slice_idle_sec: float = 4.5
     micro_slice_wait_timeout_sec: float = 18.0
     focus_lease_sec: float = 1.8
+    sticky_exclusive_sec: float = 35.0
 
     allow_remote_controls: bool = False
     allow_remote_resume: bool = False
@@ -330,6 +331,7 @@ class AppConfig:
             auto_resume_idle_sec=resume_sec,
             micro_slice_idle_sec=slice_sec,
             focus_lease_sec=lease_sec,
+            sticky_exclusive_sec=max(0.0, min(300.0, float(os.environ.get("MCP_STICKY_EXCLUSIVE_SEC", "35.0")))),
             hud_enabled=hud_enabled,
             hud_hide_from_capture=hud_hide_from_capture,
             allow_remote_controls=os.environ.get("MCP_ALLOW_REMOTE_CONTROLS", "false").lower() in ("1", "true", "yes"),

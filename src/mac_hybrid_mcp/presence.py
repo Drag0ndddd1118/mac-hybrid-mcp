@@ -775,6 +775,7 @@ class PresenceCoordinator(PresenceHidMixin):
         with self._lock:
             if self._visual_exclusive_until_mono <= 0.0 or now < self._visual_exclusive_until_mono:
                 return
+            self._last_expired_exclusive_sid = self._visual_exclusive_owner_sid
             saved_pid, app_name = self._cancel_visual_exclusive_locked(clear_saved_pid=True)
             cb = self._visual_exclusive_end_callback
         if cb is not None:

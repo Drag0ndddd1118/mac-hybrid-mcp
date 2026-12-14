@@ -2,118 +2,30 @@
 
 from __future__ import annotations
 
-import re
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlparse
 
-from .. import control_strings
 from ..presence import ExecutionMode, HumanYieldInterrupt, PresenceCoordinator
-from ..security import SecurityGateway, SecurityViolationError, is_secure_event_input_enabled
+from ..security import SecurityGateway, SecurityViolationError
 from ..session_mux import DesktopFocusLeaseManager, bind_session_id, resolve_effective_session_id
+from .action_norm import (
+    SUPPORTED_MAC_ACTION_TYPES as SUPPORTED_MAC_ACTION_TYPES,
+    action_triggers_async_render,
+    normalize_mac_action,
+    resolve_scroll_pixel_deltas,
+    wait_for_window_visual_settle,
+)
 from .ax import MacAXInspector, count_meaningful_ui_elements, is_custom_drawn_hid_app
-from .hud import HudController, sanitize_hud_copy
-from .input import MacInputController, truncated_gauss_delay
+from .handoff import request_user_handoff_dialog_macos, run_user_handoff_sentinel
+from .hud import HudController
+from .input import MacInputController, canonicalize_hotkey_tokens, truncated_gauss_delay
 from .vision import MacVisionEngine, check_screen_recording_permission, compute_frame_signature_change_ratio
 
 
-def _url_identity(u: str) -> str:
-    if not u:
-        return ""
-    p = urlparse(str(u).strip())
-    return f"{(p.hostname or '').lower()}{p.path.rstrip('/')}"
-
-
-
-
-SUPPORTED_MAC_ACTION_TYPES: tuple[str, ...] = (
-    "activate", "open_file", "click", "double_click", "right_click",
-    "click_text", "click_ui", "click_mark", "paste", "set_text", "type",
-    "paste_file", "hotkey", "key", "shortcut", "scroll", "menu",
-    "wait_ms", "sleep", "wait", "delay", "wait_for_text", "wait_for_ui",
-    "assert_text", "forbid_text",
-)
-
-
-def normalize_mac_action(raw: dict[str, Any]) -> dict[str, Any]:
-    """将大模型常见的直觉动作同义词（sleep/wait/delay、key/keypress/shortcut、double_click/right_click、type/fill）无损归一化为内核原语。"""
-    if not isinstance(raw, dict):
-        return {}
-    a = dict(raw)
-    raw_t = str(a.get("type", "")).strip()
-    t = raw_t.lower()
-
-    if t in ("sleep", "wait", "delay", "sleep_ms"):
-        a["type"] = "wait_ms"
-        if "ms" not in a:
-            if "duration_ms" in a:
-                a["ms"] = a["duration_ms"]
-            elif "timeout_ms" in a:
-                a["ms"] = a["timeout_ms"]
-            elif "seconds" in a:
-                a["ms"] = float(a["seconds"]) * 1000.0
-            elif "sec" in a:
-                a["ms"] = float(a["sec"]) * 1000.0
-            else:
-                a["ms"] = 0
-        return a
-
-    if t in ("key", "keypress", "press", "shortcut", "key_combo", "hotkey"):
-        a["type"] = "hotkey"
-        raw_keys = a.get("keys")
-        norm_keys: list[str] = []
-        if isinstance(raw_keys, str) and raw_keys.strip():
-            norm_keys = [p.strip() for p in raw_keys.split("+") if p.strip()]
-        elif isinstance(raw_keys, (list, tuple)) and raw_keys:
-            for item in raw_keys:
-                s = str(item).strip()
-                if "+" in s and len(s) > 1:
-                    norm_keys.extend(p.strip() for p in s.split("+") if p.strip())
-                elif s:
-                    norm_keys.append(s)
-        elif "key" in a and str(a.get("key", "")).strip():
-            mods_raw = a.get("modifiers") if "modifiers" in a else a.get("mods", [])
-            mods: list[str] = []
-            if isinstance(mods_raw, str) and mods_raw.strip():
-                mods = [p.strip() for p in re.split(r"[+,\s]+", mods_raw) if p.strip()]
-            elif isinstance(mods_raw, (list, tuple)):
-                for m in mods_raw:
-                    ms = str(m).strip()
-                    if ms:
-                        mods.append(ms)
-            k_str = str(a["key"]).strip()
-            k_parts = [p.strip() for p in k_str.split("+") if p.strip()] if ("+" in k_str and len(k_str) > 1) else [k_str]
-            norm_keys = [*mods, *k_parts]
-        if norm_keys:
-            a["keys"] = norm_keys
-        return a
-
-    if t in ("double_click", "dblclick"):
-        a["type"] = "click"
-        a.setdefault("clicks", 2)
-        return a
-
-    if t in ("right_click", "context_click"):
-        a["type"] = "click"
-        a["button"] = "right"
-        return a
-
-    if t in ("type", "input_text", "write", "fill"):
-        a["type"] = "paste"
-        if "text" not in a:
-            if "value" in a:
-                a["text"] = str(a["value"])
-            elif "content" in a:
-                a["text"] = str(a["content"])
-        return a
-
-    if t:
-        a["type"] = t
-    return a
 
 
 def _action_app_name(a: dict[str, Any]) -> str:
@@ -154,6 +66,57 @@ class MacGUIEngine:
         self.file_resolver = file_resolver
         self.focus_lease = DesktopFocusLeaseManager(default_lease_sec=focus_lease_sec)
         self.lock = threading.RLock()
+        self._pending_visual_transition: dict[str, Any] | None = None
+
+    def _record_pending_visual_transition(
+        self,
+        window_id: int | None,
+        baseline_sig: Any,
+        budget_ms: int,
+        already_changed: bool = False,
+    ) -> None:
+        if not window_id or int(window_id) <= 0 or budget_ms <= 0:
+            return
+        self._pending_visual_transition = {
+            "ts": time.monotonic(),
+            "window_id": int(window_id),
+            "baseline_sig": baseline_sig,
+            "budget_ms": int(budget_ms),
+            "already_changed": bool(already_changed),
+        }
+
+    def settle_pending_visual_transition(
+        self,
+        window_id: int | None = None,
+        settle_ms: int | None = None,
+    ) -> dict[str, Any] | None:
+        """在动作结束即将截屏或读取 OCR 前，对刚触发异步渲染（点击标签/回车搜索/翻页滚动）的目标窗口执行自适应视觉停稳。"""
+        pend = self._pending_visual_transition
+        self._pending_visual_transition = None
+        if settle_ms is not None and int(settle_ms) <= 0:
+            return None
+        now = time.monotonic()
+        eff_wid = int(window_id) if (window_id is not None and int(window_id) > 0) else None
+        base_sig = None
+        already_changed = False
+        budget_ms = int(settle_ms) if settle_ms is not None else 0
+        if pend is not None and (now - float(pend["ts"])) < 1.45:
+            p_wid = int(pend["window_id"])
+            if eff_wid is None or eff_wid == p_wid:
+                eff_wid = p_wid
+                base_sig = pend.get("baseline_sig")
+                already_changed = bool(pend.get("already_changed", False))
+                if settle_ms is None:
+                    elapsed_ms = int(round((now - float(pend["ts"])) * 1000.0))
+                    budget_ms = max(0, int(pend["budget_ms"]) - elapsed_ms)
+        if not eff_wid or budget_ms <= 0:
+            return None
+        return wait_for_window_visual_settle(
+            lambda: self.vision.capture_window_frame_signature(eff_wid),
+            baseline_sig=base_sig,
+            max_wait_ms=budget_ms,
+            already_changed=already_changed,
+        )
 
     @property
     def human_jitter(self) -> bool:
@@ -362,6 +325,7 @@ class MacGUIEngine:
                 if win.get("stage_manager_parked"):
                     out["stage_manager_parked"] = True
                 try:
+                    self.settle_pending_visual_transition(window_id=wid)
                     ocr_items = self.vision.get_recent_or_run_ocr(window_id=wid, use_cache=False)
                     # 若当前窗口无标题且 OCR 为 0 条，自动继续尝试下一个带标题候选主窗（跳过微信 700x640 空白辅助层）
                     if not ocr_items and not str(win.get("title") or "").strip() and len(cands) > 1:
@@ -486,7 +450,7 @@ class MacGUIEngine:
         actions = [normalize_mac_action(a) for a in (actions or [])]
         interactive_types = {
             "click", "click_text", "click_ui", "click_mark", "double_click", "right_click",
-            "drag", "paste", "set_text", "paste_file", "type", "press", "key", "hotkey", "scroll",
+            "drag", "move", "paste", "set_text", "paste_file", "type", "press", "key", "hotkey", "scroll",
         }
         cur_app = str(init_app or "")
         for a in actions:
@@ -931,6 +895,7 @@ class MacGUIEngine:
                                     frame_ratio_c = compute_frame_signature_change_ratio(sig_before_c, sig_after_c2)
                             self.ax.invalidate_cache(last_app)
                             self.vision.invalidate_ocr_cache()
+                            self._record_pending_visual_transition(eff_click_wid, sig_before_c, 1350, already_changed=(frame_ratio_c >= 0.025))
                             rec = {"index": i, "type": t, "ok": True, "x": x, "y": y, "mode": mode_used}
                             if frame_ratio_c >= 0.0:
                                 rec["frame_change_ratio"] = round(frame_ratio_c, 4)
@@ -1081,6 +1046,7 @@ class MacGUIEngine:
                                 force_foreground=force_fg,
                             )
                             self.vision.invalidate_ocr_cache()
+                            self._record_pending_visual_transition(wid, None, 1350)
                             rec = {
                                 "index": i,
                                 "type": t,
@@ -1168,6 +1134,10 @@ class MacGUIEngine:
                                             f"自绘客户端 ({app}) 剪贴板粘贴后经本地 Retina OCR 核验未见 {txt_val!r} 写入（输入框尚未获得焦点，已拦截假成功；请先点击搜索框/输入框坐标或 click_text 点中『搜索』后再粘贴）"
                                         )
                                     self.hud.update_window_step(step_label="OCR 核验通过", window_id=eff_wid_p)
+                            if bool(a.get("submit") or a.get("press_enter")):
+                                sig_pre_sub = self.vision.capture_window_frame_signature(eff_wid_p) if eff_wid_p else None
+                                self.input.hotkey(["return"], pid=(None if custom_hid else app_pid), humanize=act_humanize)
+                                self._record_pending_visual_transition(eff_wid_p, sig_pre_sub, 1350)
                             rec = {"index": i, "type": t, "ok": True, "mode": mode_used, "target_pid": app_pid}
                             if ocr_verified is not None:
                                 rec["verified_by_ocr"] = ocr_verified
@@ -1194,8 +1164,11 @@ class MacGUIEngine:
                             app_q = _action_app_name(a) or last_app or ""
                             eff_pid = self._resolve_app_pid(app_q) if _action_app_name(a) else last_pid
                             keys_list = list(a.get("keys", []))
+                            canon_hk = canonicalize_hotkey_tokens(keys_list)
+                            is_nav_key = any(k in ("pagedown", "pageup", "home", "end", "up", "down") for k in canon_hk)
                             custom_hid = is_custom_drawn_hid_app(app_q, pid=eff_pid)
-                            if custom_hid and eff_pid:
+                            sig_pre_hk = self.vision.capture_window_frame_signature(last_wid) if last_wid else None
+                            if (custom_hid or (is_nav_key and self.presence.is_visual_exclusive_active())) and eff_pid:
                                 if int(eff_pid) not in raised_pids:
                                     unp = self.ax.ensure_window_ready_for_physical_click(eff_pid, last_wid, app_q)
                                     if unp and unp.get("window_id"):
@@ -1208,26 +1181,140 @@ class MacGUIEngine:
                             else:
                                 directed_pid = eff_pid if (eff_pid and not force_fg) else None
                             self.input.hotkey(keys_list, pid=directed_pid, humanize=act_humanize)
-                            if custom_hid and any(str(k).lower() in ("f", "k") for k in keys_list):
+                            if custom_hid and any(k in ("f", "k") for k in canon_hk):
                                 time.sleep(0.090)
+                            async_budget = action_triggers_async_render({"type": "hotkey", "keys": canon_hk})
+                            if async_budget > 0:
+                                self._record_pending_visual_transition(last_wid, sig_pre_hk, async_budget)
                             self.vision.invalidate_ocr_cache()
                             rec = {
                                 "index": i,
                                 "type": t,
                                 "ok": True,
+                                "keys": canon_hk or keys_list,
                                 "directed_pid": directed_pid,
                                 "mode": "custom_drawn_foreground_hid" if custom_hid else ("pid_background_directed" if directed_pid else "foreground_hid"),
                             }
 
+                        elif t == "move":
+                            snap_ref_id = str(a.get("snapshot_id", ""))
+                            if "img_x" in a or "img_y" in a or a.get("from_screenshot"):
+                                mx, my = self.vision.map_screenshot_pixel_to_logical(
+                                    float(a.get("img_x", a.get("x", 0))),
+                                    float(a.get("img_y", a.get("y", 0))),
+                                    snapshot_id=snap_ref_id,
+                                    session_id=eff_sid,
+                                )
+                            elif "rel_x" in a or "rel_y" in a:
+                                if not last_win:
+                                    raise ValueError("使用 rel_x/rel_y 需先执行 activate 定位应用窗口")
+                                mx = last_win[0] + float(a.get("rel_x", 0))
+                                my = last_win[1] + float(a.get("rel_y", 0))
+                            else:
+                                mx, my = float(a.get("x", 0)), float(a.get("y", 0))
+                            self.input.move(mx, my, hud=self.hud)
+                            rec = {"index": i, "type": t, "ok": True, "x": mx, "y": my}
+
                         elif t == "scroll":
+                            app_s = _action_app_name(a) or last_app or ""
+                            if app_s:
+                                self.security.check_app_allowed(app_s)
+                            pid_s = self._resolve_app_pid(app_s) if (app_s and app_s != last_app) else last_pid
+                            wid_s = int(a["window_id"]) if a.get("window_id") is not None else None
+                            win_bounds_s = None
+                            if wid_s is not None and hasattr(self.ax, "get_single_window_bounds"):
+                                wb = self.ax.get_single_window_bounds(wid_s)
+                                if wb:
+                                    win_bounds_s = (int(wb["x"]), int(wb["y"]), int(wb["width"]), int(wb["height"]))
+                            if win_bounds_s is None and pid_s:
+                                # 优先命中目标进程当前处于最前层的可见子窗（如微信独立弹出的『搜一搜』窗口）
+                                try:
+                                    for vw in self.ax.list_visible_windows(preserve_z_order=True) or []:
+                                        if int(vw.get("pid", -1)) == int(pid_s) and int(vw.get("width", 0)) >= 240 and int(vw.get("height", 0)) >= 200:
+                                            wid_s = int(vw["window_id"]) if vw.get("window_id") else wid_s
+                                            win_bounds_s = (int(vw["x"]), int(vw["y"]), int(vw["width"]), int(vw["height"]))
+                                            break
+                                except Exception:
+                                    pass
+                            if wid_s is None:
+                                wid_s = last_wid
+                            if win_bounds_s is None:
+                                win_bounds_s = last_win
+
+                            snap_ref_id = str(a.get("snapshot_id", ""))
                             at_xy = None
-                            if "x" in a and "y" in a:
+                            if "img_x" in a or "img_y" in a or a.get("from_screenshot"):
+                                at_xy = self.vision.map_screenshot_pixel_to_logical(
+                                    float(a.get("img_x", a.get("x", 0))),
+                                    float(a.get("img_y", a.get("y", 0))),
+                                    snapshot_id=snap_ref_id,
+                                    session_id=eff_sid,
+                                )
+                            elif "x" in a and "y" in a:
                                 at_xy = (float(a["x"]), float(a["y"]))
-                            elif last_win:
-                                at_xy = (last_win[0] + last_win[2] * 0.5, last_win[1] + last_win[3] * 0.5)
-                            self.input.scroll(int(a.get("amount", 0)), at_xy=at_xy, hud=self.hud)
+                            elif ("rel_x" in a or "rel_y" in a) and win_bounds_s:
+                                at_xy = (win_bounds_s[0] + float(a.get("rel_x", 0)), win_bounds_s[1] + float(a.get("rel_y", 0)))
+                            elif win_bounds_s:
+                                # 悬停在窗口正文区（水平 52%、垂直 56%），避开顶部固定搜索栏与左侧边栏
+                                at_xy = (
+                                    round(win_bounds_s[0] + win_bounds_s[2] * 0.52, 1),
+                                    round(win_bounds_s[1] + win_bounds_s[3] * 0.56, 1),
+                                )
+
+                            custom_hid_s = is_custom_drawn_hid_app(app_s, pid=pid_s)
+                            if custom_hid_s and pid_s and int(pid_s) not in raised_pids:
+                                unp_s = self.ax.ensure_window_ready_for_physical_click(pid_s, wid_s, app_s)
+                                if unp_s and unp_s.get("window_id"):
+                                    wid_s = int(unp_s["window_id"])
+                                    win_bounds_s = (int(unp_s["x"]), int(unp_s["y"]), int(unp_s["width"]), int(unp_s["height"]))
+                                    if "x" not in a and "img_x" not in a and "rel_x" not in a:
+                                        at_xy = (
+                                            round(win_bounds_s[0] + win_bounds_s[2] * 0.52, 1),
+                                            round(win_bounds_s[1] + win_bounds_s[3] * 0.56, 1),
+                                        )
+                                raised_pids.add(int(pid_s))
+
+                            dy_px, dx_px = resolve_scroll_pixel_deltas(a)
+                            sig_pre_s = self.vision.capture_window_frame_signature(wid_s) if wid_s else None
+                            sc_meta = self.input.scroll(
+                                int(a.get("amount", 0)),
+                                at_xy=at_xy,
+                                hud=self.hud,
+                                dy_px=dy_px,
+                                dx_px=dx_px,
+                                target_pid=pid_s,
+                                force_foreground=bool(force_fg or custom_hid_s),
+                            )
+                            sc_ratio = -1.0
+                            if sig_pre_s is not None and wid_s:
+                                time.sleep(0.045)
+                                sig_post_s = self.vision.capture_window_frame_signature(wid_s)
+                                sc_ratio = compute_frame_signature_change_ratio(sig_pre_s, sig_post_s)
+                            self._record_pending_visual_transition(wid_s, sig_pre_s, 420, already_changed=(sc_ratio >= 0.015))
                             self.vision.invalidate_ocr_cache()
-                            rec = {"index": i, "type": t, "ok": True}
+                            rec = {
+                                "index": i,
+                                "type": t,
+                                "ok": True,
+                                "dy_px": dy_px,
+                                "dx_px": dx_px,
+                                "ticks": sc_meta.get("ticks", 0) if isinstance(sc_meta, dict) else 0,
+                                **({"x": at_xy[0], "y": at_xy[1]} if at_xy else {}),
+                                **({"window_id": wid_s} if wid_s else {}),
+                                **({"frame_change_ratio": round(sc_ratio, 4)} if sc_ratio >= 0.0 else {}),
+                            }
+
+                        elif t == "wait_for_change":
+                            wid_w = int(a["window_id"]) if a.get("window_id") is not None else last_wid
+                            timeout_ms_w = int(max(60, min(8000, float(a.get("timeout_ms", a.get("ms", 1400))))))
+                            st_res = wait_for_window_visual_settle(
+                                lambda _w=wid_w: self.vision.capture_window_frame_signature(_w),
+                                baseline_sig=None,
+                                max_wait_ms=timeout_ms_w,
+                            )
+                            self._pending_visual_transition = None
+                            self.vision.invalidate_ocr_cache()
+                            rec = {"index": i, "type": t, "ok": True, **st_res}
 
                         elif t == "wait_for_ui":
                             app = _action_app_name(a) or last_app or ""
@@ -1307,128 +1394,19 @@ class MacGUIEngine:
         secure_input_fn: Callable[[], bool] | None = None,
         poll_interval_sec: float = 0.06,
     ) -> dict[str, Any]:
-        clean_title = sanitize_hud_copy(message, max_len=14, fallback="请完成验证")
-        check_secure = secure_input_fn or is_secure_event_input_enabled
-        max_wait = max(0.3, min(120.0, float(timeout_sec)))
-
-        use_sentinel_loop = self.hud.enabled or (secure_input_fn is not None) or (sys.platform != "darwin")
-
-        with self.presence.privacy_shield():
-            self.presence.unregister_controlled_window()
-            self.hud.unlock_all_windows()
-            if not use_sentinel_loop and sys.platform == "darwin":
-                res = self.request_user_handoff_dialog(clean_title, timeout_sec=int(max_wait))
-                self.presence.check_not_stopped()
-                if res.get("approved"):
-                    self.presence.grant_immediate_resume()
-                return res
-
-            self.hud.clear_action_signals()
-            self.hud.show_handoff(prompt=clean_title, subtitle="暂停截屏", progress=0.0)
-
-            start_mono = time.monotonic()
-            deadline = start_mono + max_wait
-            initial_url = ""
-            if url_probe_fn is not None:
-                try:
-                    initial_url = str(url_probe_fn() or "")
-                except Exception:
-                    initial_url = ""
-            initial_url_id = _url_identity(initial_url)
-            url_forbid = (resume_when_url_not_contains or "").strip().lower()
-
-            try:
-                saw_secure_input = bool(check_secure())
-                human_interacted = False
-                idle_target = self.presence.auto_resume_idle_sec
-                while time.monotonic() < deadline:
-                    if self.hud.consume_cancel_signal():
-                        return {"approved": False, "cancelled": True, "resumed_by": "capsule_cancel"}
-                    self.presence.check_not_stopped()
-                    if self.presence.is_manual_paused():
-                        return {"ready": False, "approved": False, "resumed_by": "manual_pause"}
-                    if self.hud.consume_resume_signal():
-                        self.presence.grant_immediate_resume()
-                        return {"approved": True, "ready": True, "resumed_by": "capsule_continue", "privacy_shield_enforced": True}
-
-                    if self.presence._last_human_mono > start_mono:
-                        human_interacted = True
-
-                    secure_now = bool(check_secure())
-                    if secure_now:
-                        saw_secure_input = True
-
-                    if auto_resume_after_input and saw_secure_input and human_interacted and (not secure_now):
-                        self.presence.grant_immediate_resume()
-                        return {"approved": False, "ready": True, "resumed_by": "secure_input_completed", "privacy_shield_enforced": True}
-
-                    if url_probe_fn is not None and not secure_now and (auto_resume_after_input or url_forbid):
-                        try:
-                            cur_url = str(url_probe_fn() or "")
-                        except Exception:
-                            cur_url = ""
-                        if cur_url:
-                            if url_forbid and url_forbid in initial_url.lower() and url_forbid not in cur_url.lower():
-                                self.presence.grant_immediate_resume()
-                                return {
-                                    "approved": False,
-                                    "ready": True,
-                                    "resumed_by": "url_transition",
-                                    "privacy_shield_enforced": True,
-                                }
-                            if auto_resume_after_input and not url_forbid and human_interacted and initial_url_id and (_url_identity(cur_url) != initial_url_id):
-                                self.presence.grant_immediate_resume()
-                                return {
-                                    "approved": False,
-                                    "ready": True,
-                                    "resumed_by": "url_transition",
-                                    "privacy_shield_enforced": True,
-                                }
-
-                    if auto_resume_after_input and human_interacted and (not secure_now):
-                        idle = self.presence.seconds_since_human_input()
-                        if idle >= idle_target:
-                            self.presence.grant_immediate_resume()
-                            return {"approved": False, "ready": True, "resumed_by": "auto_idle_after_input", "privacy_shield_enforced": True}
-                        prog = min(1.0, max(0.0, (idle - 0.25) / max(0.15, idle_target - 0.25))) if idle > 0.25 else 0.0
-                        self.hud.show_handoff(prompt=clean_title, subtitle="松手即续", progress=prog)
-                    elif human_interacted:
-                        self.hud.show_handoff(prompt=clean_title, subtitle="正在输入", progress=0.0)
-
-                    time.sleep(max(0.015, float(poll_interval_sec)))
-
-                still_busy = bool(check_secure()) or (human_interacted and self.presence.seconds_since_human_input() < 4.0)
-                if still_busy:
-                    return {
-                        "approved": False,
-                        "timed_out": False,
-                        "status": "human_still_operating",
-                        "hint": "用户正在输入中，请立即再次调用 request_user_handoff 以无缝续接等待",
-                    }
-                return {"approved": False, "timed_out": True}
-            finally:
-                self.hud.hide()
+        return run_user_handoff_sentinel(
+            self.presence,
+            self.hud,
+            message,
+            timeout_sec=timeout_sec,
+            resume_when_url_not_contains=resume_when_url_not_contains,
+            auto_resume_after_input=auto_resume_after_input,
+            url_probe_fn=url_probe_fn,
+            secure_input_fn=secure_input_fn,
+            poll_interval_sec=poll_interval_sec,
+            dialog_fn=lambda msg, t_sec: self.request_user_handoff_dialog(msg, timeout_sec=t_sec),
+        )
 
     @staticmethod
     def request_user_handoff_dialog(message: str, timeout_sec: int = 75) -> dict[str, Any]:
-        if sys.platform != "darwin":
-            return {"approved": False, "error": "仅支持 macOS"}
-        lang = control_strings.language()
-        title = control_strings.label("人机接力", lang)
-        resume = control_strings.label("继续", lang)
-        cancel = control_strings.label("取消", lang)
-        safe_msg = control_strings.label(sanitize_hud_copy(message, max_len=60, fallback="请完成验证"), lang)
-        safe_msg = safe_msg.replace("\\", "\\\\").replace('"', '\\"')
-        osa = (
-            f'display dialog "{safe_msg}" with title "{title}" '
-            f'buttons {{"{cancel}", "{resume}"}} default button "{resume}" '
-            f"giving up after {max(10, int(timeout_sec))}"
-        )
-        try:
-            r = subprocess.run(["/usr/bin/osascript", "-e", osa], capture_output=True, text=True, timeout=timeout_sec + 5)
-            out = (r.stdout or "").strip()
-            if "gave up:true" in out:
-                return {"approved": False, "timed_out": True}
-            return {"approved": r.returncode == 0 and resume in out, "timed_out": False}
-        except Exception as e:
-            return {"approved": False, "error": str(e)}
+        return request_user_handoff_dialog_macos(message, timeout_sec=timeout_sec, run_fn=subprocess.run)

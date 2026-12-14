@@ -96,7 +96,7 @@ def test_screen_pin_notification_english():
 def test_cli_bilingual_doctor_and_english_help(capsys, tmp_path):
     from mac_hybrid_mcp import __version__, cli
 
-    assert __version__ == "1.0.0"
+    assert __version__ == "1.1.0"
     help_text = cli.build_parser().format_help()
     assert "Remote MCP server for macOS" in help_text
 

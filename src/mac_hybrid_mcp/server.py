@@ -294,6 +294,12 @@ class RuntimeContainer:
         threading.Thread(target=self.gui.warmup_frameworks, name="mcp-warmup", daemon=True).start()
 
     def _on_visual_exclusive_ended(self, saved_user_pid: int | None, app_name: str) -> None:
+        expired_sid = str(getattr(self.presence, "_last_expired_exclusive_sid", "") or "")
+        if expired_sid:
+            self.presence._last_expired_exclusive_sid = ""
+            with contextlib.suppress(Exception):
+                self.hud.unlock_session_windows(expired_sid)
+                self.presence.unregister_session_windows(expired_sid)
         try:
             if self.hud.enabled:
                 self.hud.show_completed(target=app_name or "视觉任务", released=True)
