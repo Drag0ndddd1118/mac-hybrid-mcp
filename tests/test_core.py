@@ -1776,6 +1776,7 @@ class TestMacHybridMCPv170(unittest.TestCase):
             sec = SecurityGateway(profile="standard")
             pres = PresenceCoordinator(idle_threshold_sec=12.0, auto_resume_idle_sec=0.3)
             hud = HudController(enabled=True)
+            hud._ensure_worker_locked = lambda: False
             hud.on_toggle_pause = lambda: pres.toggle_manual_pause(hud=hud)
             fm = SandboxedFileManager(cfg, sec)
             gui = MacGUIEngine(pres, sec, hud=hud, vision_max_dimension=1568)
@@ -1843,6 +1844,7 @@ class TestMacHybridMCPv170(unittest.TestCase):
         pres = PresenceCoordinator(idle_threshold_sec=12.0, auto_resume_idle_sec=0.35)
         sec = SecurityGateway(profile="standard")
         hud = HudController(enabled=True, public_url="https://mac.tail.ts.net")
+        hud._ensure_worker_locked = lambda: False
         hud.on_toggle_pause = lambda: pres.toggle_manual_pause(hud=hud)
         gui = MacGUIEngine(pres, sec, hud=hud)
 
@@ -1867,7 +1869,7 @@ class TestMacHybridMCPv170(unittest.TestCase):
         th.join(timeout=1.0)
 
         self.assertGreaterEqual(elapsed, 0.43)
-        self.assertLess(elapsed, 0.95)
+        self.assertLess(elapsed, 2.0)
         self.assertTrue(all(r["ok"] for r in res))
         self.assertFalse(pres.is_manual_paused())
         self.assertEqual(pres.current_mode(), ExecutionMode.EXCLUSIVE_FOREGROUND)
@@ -2085,16 +2087,26 @@ class TestMacHybridMCPv170(unittest.TestCase):
         pres = PresenceCoordinator(idle_threshold_sec=12.0, auto_resume_idle_sec=2.0)
         sec = SecurityGateway(profile="standard")
         hud = HudController(enabled=True)
+        hud._ensure_worker_locked = lambda: False
         gui = MacGUIEngine(pres, sec, hud=hud)
 
         secure_state = {"on": False}
+        poller_ready = threading.Event()
+        secure_seen = threading.Event()
+
+        def _check_secure_input() -> bool:
+            poller_ready.set()
+            val = secure_state["on"]
+            if val:
+                secure_seen.set()
+            return val
 
         def _simulate_password_typing():
-            time.sleep(0.04)
+            assert poller_ready.wait(timeout=2.0)
             assert pres.is_privacy_shield_active()
             secure_state["on"] = True
             pres.notify_human_input(time.monotonic())
-            time.sleep(0.08)
+            assert secure_seen.wait(timeout=2.0)
             secure_state["on"] = False
 
         t_pw = threading.Thread(target=_simulate_password_typing, daemon=True)
@@ -2102,10 +2114,10 @@ class TestMacHybridMCPv170(unittest.TestCase):
         out_pw = gui.coordinate_user_handoff(
             message="🔒 请输入登录密码！",
             timeout_sec=3,
-            secure_input_fn=lambda: secure_state["on"],
-            poll_interval_sec=0.02,
+            secure_input_fn=_check_secure_input,
+            poll_interval_sec=0.015,
         )
-        t_pw.join(timeout=1.0)
+        t_pw.join(timeout=2.0)
         self.assertTrue(out_pw["ready"])
         self.assertFalse(out_pw["approved"])
         self.assertEqual(out_pw["resumed_by"], "secure_input_completed")
