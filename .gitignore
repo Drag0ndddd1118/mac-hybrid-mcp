@@ -1,0 +1,44 @@
+# Secrets, browser profiles & OAuth persistence
+.env
+.env.*
+!.env.example
+.oauth_state.json
+.oauth_state.tmp
+.macros.json
+.macros.tmp
+.browser_profile/
+.browser_profile_*/
+.http_server.lock
+.tunnel_instance.json
+isolated-cloudflared.yml
+bin/
+*.bak
+*.bak.*
+*.tmp
+cloudflared.yml
+*.pem
+*.key
+*.p12
+*.pfx
+*credentials*.json
+
+# Runtime logs & rotated audit trail
+logs/
+*.log
+audit.jsonl
+audit.jsonl.*
+
+# Python & packaging
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# macOS
+.DS_Store
+._*

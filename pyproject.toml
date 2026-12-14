@@ -1,0 +1,64 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mac-hybrid-mcp"
+version = "1.0.0"
+description = "Remote MCP for macOS with automatic subdomains, browser and desktop tools, task coordination and human handoff."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [
+    { name = "mac-hybrid-mcp contributors" }
+]
+keywords = ["mcp", "mcp-server", "remote-mcp", "macos", "claude", "gemini", "chatgpt", "browser-automation", "accessibility", "quartz", "jxa", "oauth2", "bilingual"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: MacOS X",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS :: MacOS X",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+    "mcp[cli]>=1.8.0,<3.0.0",
+    "starlette>=0.40.0",
+    "uvicorn>=0.32.0",
+    "uvloop>=0.21.0; sys_platform == 'darwin'",
+    "orjson>=3.10.0",
+    "numpy>=1.26.0",
+    "pillow>=10.4.0",
+    "pydantic>=2.8.0",
+    "python-dotenv>=1.0.1",
+    "pypdf>=5.0.0",
+    "python-docx>=1.1.2",
+    "openpyxl>=3.1.5",
+    "pyobjc-core>=10.3; sys_platform == 'darwin'",
+    "pyobjc-framework-Cocoa>=10.3; sys_platform == 'darwin'",
+    "pyobjc-framework-Quartz>=10.3; sys_platform == 'darwin'",
+    "pyobjc-framework-ApplicationServices>=10.3; sys_platform == 'darwin'",
+    "pyobjc-framework-Vision>=10.3; sys_platform == 'darwin'",
+    "pyobjc-framework-LocalAuthentication>=10.3; sys_platform == 'darwin'",
+]
+
+[project.optional-dependencies]
+browser = [
+    "playwright>=1.49.0",
+]
+docs = []
+all = [
+    "playwright>=1.49.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "httpx>=0.27,<1",
+]
+
+[project.scripts]
+mac-hybrid-mcp = "mac_hybrid_mcp.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mac_hybrid_mcp"]
