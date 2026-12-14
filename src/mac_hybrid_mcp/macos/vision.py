@@ -33,7 +33,13 @@ FAIL_CLOSED_GROUNDING_CONTRACT = (
 )
 
 
+_SR_PERM_GRANTED_CACHE: bool = False
+
+
 def check_screen_recording_permission() -> bool:
+    global _SR_PERM_GRANTED_CACHE
+    if _SR_PERM_GRANTED_CACHE:
+        return True
     """预检当前守护进程是否已获得生效的 macOS 屏幕录制（Screen Recording）TCC 权限。"""
     if sys.platform != "darwin":
         return True
@@ -41,7 +47,10 @@ def check_screen_recording_permission() -> bool:
         import Quartz
 
         if hasattr(Quartz, "CGPreflightScreenCaptureAccess"):
-            return bool(Quartz.CGPreflightScreenCaptureAccess())
+            _ok = bool(Quartz.CGPreflightScreenCaptureAccess())
+            if _ok:
+                _SR_PERM_GRANTED_CACHE = True
+            return _ok
     except Exception:
         pass
     return True
@@ -465,8 +474,7 @@ class MacVisionEngine:
         rgba = np.empty((h, w, 4), dtype=np.uint8)
         rgba[:, :, :3] = rgb
         rgba[:, :, 3] = 255
-        raw_bytes = rgba.tobytes()
-        provider = Quartz.CGDataProviderCreateWithData(None, raw_bytes, len(raw_bytes), None)
+        provider = Quartz.CGDataProviderCreateWithData(None, rgba, rgba.nbytes, None)
         color_space = Quartz.CGColorSpaceCreateDeviceRGB()
         binfo = int(Quartz.kCGBitmapByteOrder32Big) | int(Quartz.kCGImageAlphaNoneSkipLast)
         cg_img = Quartz.CGImageCreate(
@@ -482,7 +490,7 @@ class MacVisionEngine:
             False,
             Quartz.kCGRenderingIntentDefault,
         )
-        return cg_img, raw_bytes
+        return cg_img, rgba
 
     def _capture_rgb_and_meta(
         self,
@@ -499,6 +507,7 @@ class MacVisionEngine:
         import Quartz
 
         ordered_wins = self.ax.list_visible_windows(preserve_z_order=True)
+        self._tls.last_ordered_wins = ordered_wins
         self.presence.pulse_display_wake(4)
         owner_app = ""
 
@@ -506,9 +515,11 @@ class MacVisionEngine:
             wid = int(window_id)
             origin = (0, 0)
             logical_sz = None
+            matched_win = False
             wins_info = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionIncludingWindow, wid)
             for w in wins_info or []:
                 if int(w.get(Quartz.kCGWindowNumber, -1)) == wid:
+                    matched_win = True
                     owner_app = str(w.get(Quartz.kCGWindowOwnerName, "") or "")
                     meta = {
                         "app": owner_app,
@@ -522,27 +533,19 @@ class MacVisionEngine:
                         logical_sz = (lw, lh)
                     break
 
-            # 若窗口处于台前调度侧栏缩略或收缩动画期（宽或高 < 320），先唤出等待展开至完整尺寸再截屏
-            if logical_sz and (logical_sz[0] < 320 or logical_sz[1] < 320) and owner_app:
-                pid, _ = self.ax.get_window_owner_info(wid)
-                unparked = self.ax.ensure_window_ready_for_physical_click(pid, wid, owner_app)
-                if unparked:
-                    wid = int(unparked.get("window_id") or wid)
-                    origin = (int(unparked["x"]), int(unparked["y"]))
-                    logical_sz = (int(unparked["width"]), int(unparked["height"]))
-            if logical_sz and logical_sz[0] > 0 and logical_sz[1] > 0:
-                with self._state_lock:
-                    self._known_window_meta[int(wid)] = ((int(origin[0]), int(origin[1]), int(logical_sz[0]), int(logical_sz[1])), str(owner_app or ""))
-                    if len(self._known_window_meta) > 64:
-                        self._known_window_meta.pop(next(iter(self._known_window_meta)))
+            if not matched_win:
+                raise RuntimeError(f"window_id {wid} closed or unavailable in WindowServer")
 
+            # 纯内存零焦点抢占优先截屏：直接从 WindowServer 读取窗口离屏纹理（4ms，即使应用主线程正满载编译或停靠在台前调度侧栏也不阻塞！）
             cg_img = Quartz.CGWindowListCreateImage(
                 Quartz.CGRectNull,
                 Quartz.kCGWindowListOptionIncludingWindow,
                 wid,
                 Quartz.kCGWindowImageBoundsIgnoreFraming,
             )
-            if cg_img is None and owner_app:
+            cg_w = int(Quartz.CGImageGetWidth(cg_img)) if cg_img is not None else 0
+            cg_h = int(Quartz.CGImageGetHeight(cg_img)) if cg_img is not None else 0
+            if (cg_img is None or cg_w < 64 or cg_h < 64) and owner_app:
                 pid, _ = self.ax.get_window_owner_info(wid)
                 unparked = self.ax.ensure_window_ready_for_physical_click(pid, wid, owner_app)
                 if unparked:
@@ -555,6 +558,17 @@ class MacVisionEngine:
                         wid,
                         Quartz.kCGWindowImageBoundsIgnoreFraming,
                     )
+                    cg_w = int(Quartz.CGImageGetWidth(cg_img)) if cg_img is not None else 0
+                    cg_h = int(Quartz.CGImageGetHeight(cg_img)) if cg_img is not None else 0
+            elif logical_sz and (logical_sz[0] < 240 or logical_sz[1] < 240) and cg_w > logical_sz[0] * 3:
+                # 台前调度侧栏缩略窗：WindowServer 纹理仍是完整 Retina 尺寸，修正其真实逻辑宽高而不偷焦点
+                logical_sz = (max(1, cg_w // 2), max(1, cg_h // 2))
+
+            if logical_sz and logical_sz[0] > 0 and logical_sz[1] > 0:
+                with self._state_lock:
+                    self._known_window_meta[int(wid)] = ((int(origin[0]), int(origin[1]), int(logical_sz[0]), int(logical_sz[1])), str(owner_app or ""))
+                    if len(self._known_window_meta) > 64:
+                        self._known_window_meta.pop(next(iter(self._known_window_meta)))
             fallback_rect = None
         else:
             if region is not None:
@@ -831,6 +845,7 @@ class MacVisionEngine:
     ) -> list[dict[str, Any]]:
         if hasattr(self, "_tls"):
             self._tls.last_logical_size = None
+            self._tls.last_ordered_wins = None
         rgb, origin, _ = self._invoke_capture_rgb_and_meta(
             window_id=window_id,
             region=region,
@@ -842,9 +857,9 @@ class MacVisionEngine:
             self.store_ocr_cache(window_id, items)
         return items
 
-    def _safe_visible_windows_digest(self, limit: int = 12) -> list[dict[str, Any]]:
+    def _safe_visible_windows_digest(self, limit: int = 12, preloaded_wins: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
         try:
-            raw_wins = self.ax.list_visible_windows(preserve_z_order=True)
+            raw_wins = preloaded_wins if preloaded_wins is not None else self.ax.list_visible_windows(preserve_z_order=True)
             redacted = self.security.redact_window_list_for_output(raw_wins)
             return [
                 {
@@ -1003,24 +1018,33 @@ class MacVisionEngine:
         else:
             logical_w, logical_h = phys_w, phys_h
 
-        ocr_items: list[dict[str, Any]] = []
-        ocr_err_note = ""
-        if include_ocr or detail_ocr:
-            try:
-                ocr_items = self.ocr_from_rgb(rgb, origin_xy=crop_offset, logical_size=(logical_w, logical_h))
-                if eff_region is None and crop_offset == origin and not diff_only:
-                    self.store_ocr_cache(window_id, ocr_items, eff_sid)
-            except Exception as oe:
-                ocr_items = []
-                ocr_err_note = str(oe)
-
         eff_max_dim = self.default_max_dimension if max_dimension is None else int(max_dimension)
         target_base_w = phys_w if is_magnifier else logical_w
         target_base_h = phys_h if is_magnifier else logical_h
         scaled_w, scaled_h, _ = compute_vision_downscale(target_base_w, target_base_h, eff_max_dim)
 
         pil_img = PILImage.fromarray(rgb)
-        if (scaled_w, scaled_h) != (phys_w, phys_h):
+        ocr_rgb = rgb
+        if (not detail_ocr) and (not is_magnifier) and max(phys_w, phys_h) > 1600:
+            if max(scaled_w, scaled_h) >= 1280 and (scaled_w, scaled_h) != (phys_w, phys_h):
+                pil_img = pil_img.resize((scaled_w, scaled_h), PILImage.BILINEAR)
+                ocr_rgb = np.asarray(pil_img)
+            else:
+                ow, oh, _ = compute_vision_downscale(phys_w, phys_h, 1600)
+                ocr_rgb = np.asarray(pil_img.resize((ow, oh), PILImage.BILINEAR))
+
+        ocr_items: list[dict[str, Any]] = []
+        ocr_err_note = ""
+        if include_ocr or detail_ocr:
+            try:
+                ocr_items = self.ocr_from_rgb(ocr_rgb, origin_xy=crop_offset, logical_size=(logical_w, logical_h))
+                if eff_region is None and crop_offset == origin and not diff_only:
+                    self.store_ocr_cache(window_id, ocr_items, eff_sid)
+            except Exception as oe:
+                ocr_items = []
+                ocr_err_note = str(oe)
+
+        if (pil_img.width, pil_img.height) != (scaled_w, scaled_h):
             pil_img = pil_img.resize((scaled_w, scaled_h), PILImage.BILINEAR)
 
         coord_scale = round(float(logical_w) / float(max(1, pil_img.width)), 6)
@@ -1063,17 +1087,19 @@ class MacVisionEngine:
         eff_q = quality if magnifier_meta is None else max(quality, 82)
         img_bytes, fmt = encode_pil_fast(pil_img, quality=eff_q, prefer_webp=self.prefer_webp)
         sha_prefix = hashlib.sha256(img_bytes).hexdigest()[:12]
-        vis_wins = self._safe_visible_windows_digest()
+        cached_wins = getattr(getattr(self, "_tls", None), "last_ordered_wins", None)
+        vis_wins = self._safe_visible_windows_digest(preloaded_wins=cached_wins)
 
         preflight_ok = check_screen_recording_permission()
+        sampled_std = (float(rgb[::8, ::8].std()) if (not ocr_items and rgb.size) else 25.0)
         sr_status, diag_warn = diagnose_screen_capture_health(
             preflight_ok=preflight_ok,
             ocr_count=len(ocr_items),
             visible_windows=vis_wins,
-            rgb_std=float(rgb.std()) if rgb.size else 0.0,
+            rgb_std=sampled_std,
         )
         sharing_blocked: list[dict[str, Any]] = []
-        if sys.platform == "darwin":
+        if sys.platform == "darwin" and not ocr_items:
             try:
                 import Quartz as _Q
                 opt = _Q.kCGWindowListOptionIncludingWindow if window_id is not None else _Q.kCGWindowListOptionOnScreenOnly

@@ -40,11 +40,35 @@ def register_mcp_tools(
 ) -> None:
     mcp = self.mcp
 
+    def _clear_browser_takeover_quietly() -> None:
+        if hasattr(self.browser, "set_cdp_takeover_state"):
+            self.browser.set_cdp_takeover_state(False)
+        elif hasattr(self.browser, "_cdp") and hasattr(self.browser._cdp, "set_takeover_state"):
+            self.browser._cdp.set_takeover_state(False)
+
     def guarded(fn):
         @wraps(fn)
         def run(*args, **kwargs):
             started = False
             try:
+                if self.presence.auto_clear_expired_stopped_pause(hud=self.hud):
+                    _clear_browser_takeover_quietly()
+                if fn.__name__ == "mac_fast_action" and bool(kwargs.get("resume_if_paused")) and (
+                    self.presence.is_manual_paused() or self.presence.is_window_takeover_active()
+                ):
+                    allow_remote_res = (self.config.transport == "stdio") or bool(getattr(self.config, "allow_remote_resume", False))
+                    can_res, res_reason = self.presence.can_remote_resume(allow_override=allow_remote_res)
+                    if not can_res:
+                        self.presence.mark_remote_resume_requested(hud=self.hud)
+                        return fast_dumps({
+                            "ok": False,
+                            "blocked": True,
+                            "resume_requested": True,
+                            "may_have_executed": False,
+                            "error": res_reason,
+                        })
+                    self.presence.set_manual_pause(False, hud=self.hud, source="remote")
+                    _clear_browser_takeover_quietly()
                 with self.presence.task_scope():
                     self.presence.require_available()
                     started = True
@@ -74,6 +98,8 @@ def register_mcp_tools(
         task_space: str = "",
     ) -> str:
         """查看或动态切换人机共存模式、前台任务自动独占接管开关（set_visual_exclusive）、显式解除暂停恢复工作（resume=true，仅在用户明确要求继续时传入）或完工立即释放当前会话控制权（release_control=true）。并发时每项任务首次传 new_task=true，后续一直复用返回的 task_space。"""
+        if self.presence.auto_clear_expired_stopped_pause(hud=self.hud, force_new_task=bool(new_task)):
+            _clear_browser_takeover_quietly()
         allocated_space = ("job_" + secrets.token_hex(8)) if new_task else ""
         eff_sid = resolve_effective_session_id(allocated_space or task_space)
         self.multi_agent.touch_session(eff_sid, tool_name="get_runtime_and_presence_status")

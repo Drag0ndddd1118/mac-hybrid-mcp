@@ -487,14 +487,20 @@ class MacAXInspector:
         if force_foreground:
             front = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
             already_front = front is not None and int(front.processIdentifier()) == pid
-            if not already_front:
+            win = None
+            if already_front:
+                win0 = self.get_app_primary_window(pid, include_offscreen=True, app_hint=resolved_name)
+                if win0 and win0.get("onscreen") and not win0.get("stage_manager_parked") and win0["width"] >= 240 and win0["height"] >= 240:
+                    win = win0
+            else:
                 target.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
-            # 等待 Stage Manager 滑入动画彻底停稳（连续两帧坐标不再变化）
-            win = wait_for_window_geometry_settled(
-                lambda: self.get_app_primary_window(pid, include_offscreen=True, app_hint=resolved_name),
-                max_polls=12,
-                poll_sec=0.040,
-            )
+            if win is None:
+                # 等待 Stage Manager 滑入动画彻底停稳（连续两帧坐标不再变化）
+                win = wait_for_window_geometry_settled(
+                    lambda: self.get_app_primary_window(pid, include_offscreen=True, app_hint=resolved_name),
+                    max_polls=12,
+                    poll_sec=0.035,
+                )
             if win and win.get("stage_manager_parked"):
                 res_m = self.inspect_or_trigger_menu(resolved_name, ["窗口", "居中"])
                 if not res_m.get("ok"):
@@ -518,9 +524,9 @@ class MacAXInspector:
             }
 
         win = self.get_app_primary_window(pid, include_offscreen=True, app_hint=resolved_name)
-        # 若恰好撞上台前调度收缩过渡帧（onscreen=True 但宽高 < 320），稍候 120ms 再读一次稳定状态
-        if win and win.get("onscreen") and (win["width"] < 320 or win["height"] < 320):
-            time.sleep(0.12)
+        # 仅当窗口未被标记为台前调度侧栏停靠、却罕见出现 <320 过渡帧时稍候 60ms；已停靠侧栏窗口直接 0ms 返回！
+        if win and win.get("onscreen") and (not win.get("stage_manager_parked")) and (win["width"] < 240 or win["height"] < 240):
+            time.sleep(0.06)
             win = self.get_app_primary_window(pid, include_offscreen=True, app_hint=resolved_name) or win
         bounds = (win["x"], win["y"], win["width"], win["height"]) if win else None
         return {

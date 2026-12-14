@@ -220,6 +220,25 @@ class MacGUIEngine:
         }
         if focused_el is not None:
             out["focused_element"] = focused_el
+        front_app = str(top.get("app", "") or "").strip()
+        if front_app and not self.security.is_sensitive_window(top):
+            try:
+                _, ax_els = self.ax.collect_ui_elements(front_app, include_ref=False, use_cache=True)
+                interactive = [
+                    {
+                        "role": el.get("role"),
+                        "title": el.get("title"),
+                        "x": el.get("center_x"),
+                        "y": el.get("center_y"),
+                    }
+                    for el in (ax_els or [])
+                    if el.get("title")
+                    and el.get("role") in ("AXButton", "AXRadioButton", "AXTab", "AXCheckBox", "AXTextField", "AXPopUpButton", "AXMenuButton")
+                ][:16]
+                if interactive:
+                    out["interactive_elements"] = interactive
+            except Exception:
+                pass
         return out
 
     def _collect_guard_texts_for_window(
@@ -895,7 +914,7 @@ class MacGUIEngine:
                                     frame_ratio_c = compute_frame_signature_change_ratio(sig_before_c, sig_after_c2)
                             self.ax.invalidate_cache(last_app)
                             self.vision.invalidate_ocr_cache()
-                            self._record_pending_visual_transition(eff_click_wid, sig_before_c, 1350, already_changed=(frame_ratio_c >= 0.025))
+                            self._record_pending_visual_transition(eff_click_wid, sig_before_c, 1100, already_changed=(frame_ratio_c >= 0.008))
                             rec = {"index": i, "type": t, "ok": True, "x": x, "y": y, "mode": mode_used}
                             if frame_ratio_c >= 0.0:
                                 rec["frame_change_ratio"] = round(frame_ratio_c, 4)

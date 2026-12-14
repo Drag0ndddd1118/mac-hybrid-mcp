@@ -398,7 +398,7 @@ def wait_for_window_visual_settle(
     baseline_sig: np.ndarray | None = None,
     *,
     max_wait_ms: int = 1350,
-    poll_ms: int = 65,
+    poll_ms: int = 40,
     min_change_ratio: float = 0.012,
     stable_delta_ratio: float = 0.003,
     already_changed: bool = False,

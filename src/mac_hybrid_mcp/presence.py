@@ -78,6 +78,8 @@ class PresenceCoordinator(PresenceHidMixin):
 
         self._manual_paused: bool = False
         self._manual_pause_source: str = ""
+        self._task_stopped_until_mono: float = 0.0
+        self.stopped_task_drain_sec: float = 1.5
         self._remote_resume_requested: bool = False
         self._idle_seconds_provider: Callable[[], float] | None = idle_seconds_provider
         self._hid_sampler_started: bool = False
@@ -337,7 +339,8 @@ class PresenceCoordinator(PresenceHidMixin):
     def stop_current_tasks(self):
         with self._lock:
             self._stop_generation += 1
-            self.set_manual_pause(True)
+            self.set_manual_pause(True, source="task_stopped")
+            self._task_stopped_until_mono = time.monotonic() + max(0.0, float(self.stopped_task_drain_sec))
             self._paused_exclusive_snapshot = None
             self._downgraded_from_visual_exclusive = False
             self._downgrade_shield_grace_until = 0.0
@@ -570,12 +573,44 @@ class PresenceCoordinator(PresenceHidMixin):
         with self._lock:
             self._idle_seconds_provider = provider
 
+    def _auto_clear_expired_stopped_pause_locked(self) -> bool:
+        if (
+            self._manual_paused
+            and self._manual_pause_source == "task_stopped"
+            and self._task_stopped_until_mono > 0.0
+            and time.monotonic() >= self._task_stopped_until_mono
+        ):
+            self._manual_paused = False
+            self._manual_pause_source = ""
+            self._task_stopped_until_mono = 0.0
+            self._remote_resume_requested = False
+            return True
+        return False
+
+    def auto_clear_expired_stopped_pause(self, hud: Any = None, *, force_new_task: bool = False) -> bool:
+        cleared = False
+        with self._lock:
+            if force_new_task and self._manual_paused and self._manual_pause_source == "task_stopped":
+                self._manual_paused = False
+                self._manual_pause_source = ""
+                self._task_stopped_until_mono = 0.0
+                self._remote_resume_requested = False
+                cleared = True
+            else:
+                cleared = self._auto_clear_expired_stopped_pause_locked()
+        if cleared and hud is not None:
+            with contextlib.suppress(Exception):
+                hud.set_manual_paused_flag(False)
+        return cleared
+
     def is_manual_paused(self) -> bool:
         with self._lock:
+            self._auto_clear_expired_stopped_pause_locked()
             return self._manual_paused
 
     def manual_pause_source(self) -> str:
         with self._lock:
+            self._auto_clear_expired_stopped_pause_locked()
             return self._manual_pause_source if self._manual_paused else ""
 
     def is_remote_resume_requested(self) -> bool:
@@ -584,7 +619,8 @@ class PresenceCoordinator(PresenceHidMixin):
 
     def can_remote_resume(self, *, allow_override: bool = False) -> tuple[bool, str]:
         with self._lock:
-            local_paused = self._manual_paused and (self._manual_pause_source != "remote")
+            self._auto_clear_expired_stopped_pause_locked()
+            local_paused = self._manual_paused and (self._manual_pause_source == "local")
             win_taken = any(bool(e.get("human_takeover")) for e in self._controlled_windows.values())
             if (local_paused or win_taken) and not allow_override:
                 return (
@@ -595,6 +631,7 @@ class PresenceCoordinator(PresenceHidMixin):
 
     def mark_remote_resume_requested(self, hud: Any = None) -> None:
         with self._lock:
+            self._auto_clear_expired_stopped_pause_locked()
             self._remote_resume_requested = True
             is_paused = self._manual_paused
         if hud is not None and is_paused:
@@ -604,7 +641,10 @@ class PresenceCoordinator(PresenceHidMixin):
     def require_available(self) -> None:
         with self._lock:
             self.check_not_stopped()
+            self._auto_clear_expired_stopped_pause_locked()
             if self._manual_paused:
+                if self._manual_pause_source == "task_stopped":
+                    raise HumanYieldInterrupt("用户已终止本次任务")
                 raise HumanYieldInterrupt("用户已暂停，等待本机用户恢复")
             if self._privacy_shield_depth:
                 raise HumanYieldInterrupt("人机接力隐私护盾生效中，等待本机用户完成操作")
@@ -612,11 +652,14 @@ class PresenceCoordinator(PresenceHidMixin):
     def set_manual_pause(self, paused: bool, hud: Any = None, *, source: str = "local") -> bool:
         paused_excl_snap: tuple[str, float, int | None] | None = None
         now = time.monotonic()
-        clean_src = "remote" if str(source).strip().lower() == "remote" else "local"
+        raw_src = str(source).strip().lower()
+        clean_src = raw_src if raw_src in ("remote", "task_stopped") else "local"
         with self._lock:
             self._manual_paused = bool(paused)
             if self._manual_paused:
                 self._manual_pause_source = clean_src
+                if clean_src != "task_stopped":
+                    self._task_stopped_until_mono = 0.0
                 self._remote_resume_requested = False
                 self._resume_lease_until_mono = 0.0
                 rem = self._visual_exclusive_until_mono - now
@@ -631,6 +674,7 @@ class PresenceCoordinator(PresenceHidMixin):
                 self._cancel_visual_exclusive_locked(clear_saved_pid=True)
             else:
                 self._manual_pause_source = ""
+                self._task_stopped_until_mono = 0.0
                 self._remote_resume_requested = False
                 paused_excl_snap = self._paused_exclusive_snapshot
                 self._paused_exclusive_snapshot = None
@@ -1137,6 +1181,7 @@ class PresenceCoordinator(PresenceHidMixin):
         with self._lock:
             lease_rem = max(0.0, round(self._resume_lease_until_mono - now, 2))
             shield = self._privacy_shield_depth > 0
+            self._auto_clear_expired_stopped_pause_locked()
             mp = self._manual_paused
             sleep_guarded = self._sleep_guard_depth > 0
             win_list = [
