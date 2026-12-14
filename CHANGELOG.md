@@ -8,7 +8,7 @@ All notable changes to `mac-hybrid-mcp` will be documented in this file. See [RE
 
 ### Seamless Task Termination vs. Manual Pause
 - **Zero-Click New-Task Continuation**: Decoupled **Stop/Cancel Current Task** (`stop_current_tasks` / `source="task_stopped"`) from manual local pause (`⌃⌥Space` / `source="local"`). Clicking **Stop Task** immediately aborts in-flight calls and drains residual parallel RPCs from the terminated turn for `1.5s`, then automatically unlocks so subsequent AI instructions execute without requiring a manual Resume click (`new_task=true` and `resume_if_paused=true` unlock in `0ms`).
-- **Pre-Guard `resume_if_paused` Execution**: Fixed `@guarded` ordering in `mac_fast_action` so `resume_if_paused=true` evaluates before guard rejection while preserving本机 `source="local"` protection against unauthorized remote overrides.
+- **Pre-Guard `resume_if_paused` Execution**: Fixed `@guarded` ordering in `mac_fast_action` so `resume_if_paused=true` evaluates before guard rejection while preserving local `source="local"` protection against unauthorized remote overrides.
 
 ### 5x–25x Hot-Path Latency Optimizations
 - **Pure-RAM `CGWindowListCreateImage` Fast-Path**: Captures narrow (`<320px`), background, and busy-app windows directly from `WindowServer` backing textures (`~58ms` vs `3.2s–10.4s` synchronous AX/menu-bar unpark stalls, zero focus theft), with `<1ms` stale-window failover without spawning `/usr/sbin/screencapture`.
