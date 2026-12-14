@@ -4,6 +4,17 @@ English | [简体中文](CHANGELOG_ZH.md)
 
 All notable changes to `mac-hybrid-mcp` will be documented in this file. See [README.md](README.md) for installation and quick start.
 
+## v1.2.1 (2026-12-14) - Window-Scoped Privacy Guard & SwiftUI/UIKit GUI Precision
+
+### Fail-Closed Window Capture Privacy Guard
+- **No Silent Full-Screen Fallback on `window_id`**: `look_at_mac_screen(window_id=...)` now fails closed (`window_closed: true`, `mode: "blocked_fullscreen_privacy_guard"`) instead of silently falling back to a full-screen screenshot + OCR when the target window closes or crashes. Also detects and blocks region fallback (`blocked_foreign_window_privacy_guard`) if a different background application is now exposed in the closed window's former bounds (pass `allow_fullscreen_fallback=true` only when full-screen fallback is explicitly desired).
+
+### SwiftUI / iOS-on-Mac Click Precision & Action Ergonomics
+- **iOS-on-Mac Wrapper Detection & Anti-Double-Tap Guard**: Automatically detects Apple Silicon `Designed for iPhone/iPad` (`UIKitSystem` / `Wrapper/*.app`) bundles where background `AXPress` on navigation-bar items can return false success, routing directly to clean single-shot Quartz clicks. Added a two-sample progressive animation check (`55ms + 65ms`) before foreground click escalation so slow-starting sheet animations are never double-tapped into immediate dismissal, plus `background=false` / `prefer_background=false` -> `force_foreground=true` override support.
+- **Viewport-Filtered `post_state.interactive_elements` & Deeper Sheet Traversal**: Filters out off-screen scrolled AX nodes (e.g., negative-`y` rows above a `ScrollView`) against `frontmost_window.bounds`, increases preview capacity to 20 visible controls, and deepens AX tree + `AXSheets` traversal (`depth=12`) for nested SwiftUI/UIKit modal `List` sheets.
+- **Native `drag` / `long_press` / `mouse_down` / `mouse_up` Support**: Normalized intuitive `drag` / coordinate-`swipe` (`start_x/end_x`, `from_x/to_x`, `duration_ms`), `long_press` (`hold_ms`), and atomic `mouse_down` / `mouse_up` actions in `mac_fast_action`.
+- **Idle Transport-Parent Session Folding**: `new_task=true` now links the spawned `task_space` to its underlying transport connection and folds idle empty parent shells out of `multi_agent.peer_sessions`.
+
 ## v1.2.0 (2026-12-14) - Zero-Click New-Task Continuation & Hot-Path Speed Upgrade
 
 ### Seamless Task Termination vs. Manual Pause

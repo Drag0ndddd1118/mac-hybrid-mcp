@@ -4,6 +4,17 @@
 
 本文件记录 `mac-hybrid-mcp` 的重要版本变更。安装与快速上手请参阅 [README_ZH.md](README_ZH.md)。
 
+## v1.2.1 (2026-12-14) - 窗口级截图防越界隐私护盾与 SwiftUI/UIKit 精准操控
+
+### 窗口级截图失败闭锁（杜绝静默退化全屏扫入私人窗口）
+- **`window_id` 失效默认闭锁防越界**：显式传入 `look_at_mac_screen(window_id=...)` 时，若目标窗口刚刚关闭或意外退出，默认不再静默退化为全屏截图与全屏 OCR，而是直接返回轻量的 `window_closed: true`（`blocked_fullscreen_privacy_guard`）；即使命中历史区域缓存，若检测到原矩形位置现已暴露其他后台应用窗口也会自动拦截（`blocked_foreign_window_privacy_guard`），仅在显式传 `allow_fullscreen_fallback=true` 时才允许退化全屏。
+
+### SwiftUI / iOS-on-Mac 点击精度与动作原语增强
+- **iOS-on-Mac 容器识别与防弹窗二次误触（Anti-Double-Tap）**：自动识别 Apple Silicon 上的 `Designed for iPhone/iPad`（`Wrapper/*.app`）应用，跳过导航栏可能假成功的后台 `AXPress` 直走单次精准点击；在前台补点升级前新增两阶段渐进动画检测（`55ms + 65ms`），防止弹窗刚起滑时原地补第二枪误点右上角「完成/关闭」按钮，并支持 `background=false` / `prefer_background=false` 显式强制物理点击。
+- **`post_state.interactive_elements` 视口裁剪与深层弹窗穿透**：自动按 `frontmost_window.bounds` 剔除已滚出窗口外的负坐标节点，确保当前屏幕可见控件不被挤出预览列表（容量提升至 20 项），并将无障碍树遍历深度提升至 `12` 层且穿透 `AXSheets` 子层。
+- **补齐 `drag` / `long_press` / `mouse_down` / `mouse_up` 原语**：`mac_fast_action` 原生支持 `drag` 与带起止坐标的 `swipe`（兼容 `start_x/end_x`、`from_x/to_x`、`duration_ms`）、长按解锁 `long_press`（`hold_ms`）以及原子 `mouse_down` / `mouse_up`。
+- **折叠同源闲置父连接会话**：调用 `new_task=true` 派生独立 `task_space` 后，自动折叠底层闲置空父会话，消除 `multi_agent.peer_sessions` 中的幽灵并发计数。
+
 ## v1.2.0 (2026-12-14) - 终止任务无感续接与热路径极速升级
 
 ### 任务终止与手动暂停解耦（发新指令零点击直通）

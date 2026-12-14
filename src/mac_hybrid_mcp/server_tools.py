@@ -100,9 +100,14 @@ def register_mcp_tools(
         """查看或动态切换人机共存模式、前台任务自动独占接管开关（set_visual_exclusive）、显式解除暂停恢复工作（resume=true，仅在用户明确要求继续时传入）或完工立即释放当前会话控制权（release_control=true）。并发时每项任务首次传 new_task=true，后续一直复用返回的 task_space。"""
         if self.presence.auto_clear_expired_stopped_pause(hud=self.hud, force_new_task=bool(new_task)):
             _clear_browser_takeover_quietly()
+        base_transport_sid = resolve_effective_session_id("")
         allocated_space = ("job_" + secrets.token_hex(8)) if new_task else ""
         eff_sid = resolve_effective_session_id(allocated_space or task_space)
-        self.multi_agent.touch_session(eff_sid, tool_name="get_runtime_and_presence_status")
+        self.multi_agent.touch_session(
+            eff_sid,
+            tool_name="get_runtime_and_presence_status",
+            parent_session_id=(base_transport_sid if (new_task and base_transport_sid != eff_sid) else ""),
+        )
 
         sm = set_mode.strip().lower() if set_mode else ""
         valid_modes = {"", "auto", "window_exclusive", "global_exclusive", ExecutionMode.COOP_BACKGROUND, ExecutionMode.EXCLUSIVE_FOREGROUND}
@@ -279,6 +284,7 @@ def register_mcp_tools(
         detail_ocr: bool = False,
         all_displays: bool = False,
         max_dimension: int | None = None,
+        allow_fullscreen_fallback: bool = False,
         task_space: str = "",
     ):
         """纯内存极速截图（默认高兼容 JPEG + 零 PNG 编码紧凑离线 OCR + 16 槽环形 `snapshot_id` 防多对话并发插队）。"""
@@ -301,6 +307,14 @@ def register_mcp_tools(
                 if window_id is not None and int(window_id) > 0:
                     w_pid, w_app = self.gui.ax.get_window_owner_info(int(window_id))
                     if w_pid or w_app:
+                        if hasattr(self.gui, "vision") and hasattr(self.gui.ax, "get_single_window_bounds"):
+                            w_det_b = self.gui.ax.get_single_window_bounds(int(window_id))
+                            if w_det_b and w_det_b.get("width", 0) > 0 and w_det_b.get("height", 0) > 0:
+                                with self.gui.vision._state_lock:
+                                    self.gui.vision._known_window_meta[int(window_id)] = (
+                                        (int(w_det_b["x"]), int(w_det_b["y"]), int(w_det_b["width"]), int(w_det_b["height"])),
+                                        str(w_app or w_det_b.get("app") or ""),
+                                    )
                         self.hud.lock_window(
                             window_id=int(window_id),
                             pid=w_pid,
@@ -331,9 +345,10 @@ def register_mcp_tools(
                     all_displays=all_displays,
                     max_dimension=max_dimension,
                     session_id=eff_sid,
+                    allow_fullscreen_fallback=bool(allow_fullscreen_fallback),
                 )
             self.audit.record("look_at_mac_screen", str(self.presence.current_mode()), True, audit_params)
-            if snap.get("unchanged"):
+            if snap.get("unchanged") or snap.get("window_closed") or "image_bytes" not in snap:
                 return fast_dumps(snap, indent=True)
 
             meta = {k: v for k, v in snap.items() if k != "image_bytes"}

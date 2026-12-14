@@ -18,6 +18,9 @@ SUPPORTED_MAC_ACTION_TYPES: tuple[str, ...] = (
     "click", "left_click", "tap", "mouse_click",
     "double_click", "dblclick", "doubleclick",
     "right_click", "rightclick", "context_click",
+    "long_press", "press_and_hold", "hold_click",
+    "drag", "mouse_drag", "drag_and_drop",
+    "mouse_down", "mousedown", "mouse_up", "mouseup",
     "move", "hover", "mouse_move", "move_to",
     "click_text", "click_ocr", "tap_text", "find_and_click_text",
     "click_ui", "click_element", "tap_ui",
@@ -124,6 +127,43 @@ def _extract_xy_from_aliases(a: dict[str, Any]) -> None:
             return
 
 
+def _extract_drag_endpoints(a: dict[str, Any]) -> bool:
+    """提取拖拽起止点 (from_x/start_x/x1 -> x,y; to_x/end_x/x2/to/end -> drag_to=[tx,ty])。返回是否识别出明确终点。"""
+    for sx_k, sy_k in (("from_x", "from_y"), ("start_x", "start_y"), ("x1", "y1")):
+        if a.get(sx_k) is not None and a.get(sy_k) is not None:
+            a.setdefault("x", a[sx_k])
+            a.setdefault("y", a[sy_k])
+            break
+    for sp_k in ("from", "start", "from_point", "start_point"):
+        sp = a.get(sp_k)
+        if isinstance(sp, (list, tuple)) and len(sp) >= 2:
+            a.setdefault("x", sp[0])
+            a.setdefault("y", sp[1])
+            break
+        if isinstance(sp, dict) and "x" in sp and "y" in sp:
+            a.setdefault("x", sp["x"])
+            a.setdefault("y", sp["y"])
+            break
+    _extract_xy_from_aliases(a)
+
+    if isinstance(a.get("drag_to"), (list, tuple)) and len(a["drag_to"]) >= 2:
+        a["drag_to"] = [float(a["drag_to"][0]), float(a["drag_to"][1])]
+        return True
+    for ex_k, ey_k in (("to_x", "to_y"), ("end_x", "end_y"), ("x2", "y2"), ("target_x", "target_y")):
+        if a.get(ex_k) is not None and a.get(ey_k) is not None:
+            a["drag_to"] = [float(a[ex_k]), float(a[ey_k])]
+            return True
+    for ep_k in ("to", "end", "to_point", "end_point"):
+        ep = a.get(ep_k)
+        if isinstance(ep, (list, tuple)) and len(ep) >= 2:
+            a["drag_to"] = [float(ep[0]), float(ep[1])]
+            return True
+        if isinstance(ep, dict) and "x" in ep and "y" in ep:
+            a["drag_to"] = [float(ep["x"]), float(ep["y"])]
+            return True
+    return False
+
+
 def normalize_mac_action(raw: dict[str, Any]) -> dict[str, Any]:
     """将大模型常见的直觉动作与参数同义词无损归一化为内核原语。"""
     if not isinstance(raw, dict):
@@ -140,6 +180,10 @@ def normalize_mac_action(raw: dict[str, Any]) -> dict[str, Any]:
             if a.get(app_alias):
                 a["app_name"] = str(a[app_alias]).strip()
                 break
+
+    if t not in ("activate", "activate_app", "focus", "focus_app", "bring_to_front", "launch", "open_app", "switch_app", "open_file"):
+        if a.get("background") is False or a.get("prefer_background") is False or a.get("allow_background") is False:
+            a.setdefault("force_foreground", True)
 
     if t in ("activate", "activate_app", "focus", "focus_app", "bring_to_front", "launch", "open_app", "switch_app"):
         a["type"] = "activate"
@@ -226,6 +270,40 @@ def normalize_mac_action(raw: dict[str, Any]) -> dict[str, Any]:
     if t in ("click", "left_click", "tap", "mouse_click"):
         a["type"] = "click"
         _extract_xy_from_aliases(a)
+        if a.get("hold_ms") is None and a.get("duration_ms") is not None and not a.get("drag_to"):
+            a["hold_ms"] = int(float(a["duration_ms"]))
+        if a.get("hold_ms"):
+            a.setdefault("force_foreground", True)
+        return a
+
+    if t in ("long_press", "press_and_hold", "hold_click"):
+        a["type"] = "click"
+        _extract_xy_from_aliases(a)
+        raw_hold = a.get("hold_ms") if a.get("hold_ms") is not None else a.get("duration_ms")
+        a["hold_ms"] = max(50, int(float(raw_hold))) if raw_hold is not None else 650
+        a.setdefault("force_foreground", True)
+        return a
+
+    if t in ("drag", "mouse_drag", "drag_and_drop"):
+        a["type"] = "click"
+        has_end = _extract_drag_endpoints(a)
+        if not has_end and a.get("x") is not None and a.get("y") is not None:
+            a["drag_to"] = [float(a["x"]), float(a["y"])]
+        if a.get("duration_ms") is not None and a.get("drag_duration_ms") is None:
+            a["drag_duration_ms"] = int(float(a["duration_ms"]))
+        a.setdefault("force_foreground", True)
+        return a
+
+    if t in ("mouse_down", "mousedown"):
+        a["type"] = "mouse_down"
+        _extract_xy_from_aliases(a)
+        a.setdefault("force_foreground", True)
+        return a
+
+    if t in ("mouse_up", "mouseup"):
+        a["type"] = "mouse_up"
+        _extract_xy_from_aliases(a)
+        a.setdefault("force_foreground", True)
         return a
 
     if t in ("double_click", "dblclick", "doubleclick"):
@@ -270,6 +348,14 @@ def normalize_mac_action(raw: dict[str, Any]) -> dict[str, Any]:
                 if k in a:
                     a["text"] = str(a[k])
                     break
+        return a
+
+    if t == "swipe" and any(k in a for k in ("to_x", "end_x", "x2", "to", "end", "drag_to", "to_point", "end_point")):
+        a["type"] = "click"
+        _extract_drag_endpoints(a)
+        if a.get("duration_ms") is not None and a.get("drag_duration_ms") is None:
+            a["drag_duration_ms"] = int(float(a["duration_ms"]))
+        a.setdefault("force_foreground", True)
         return a
 
     if t in ("scroll", "wheel", "mouse_wheel", "swipe", "scroll_down", "scroll_up", "scroll_left", "scroll_right"):

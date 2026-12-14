@@ -2,7 +2,7 @@
 
 # mac-hybrid-mcp
 
-![Version](https://img.shields.io/badge/version-1.2.0-0ea5e9) ![Platform](https://img.shields.io/badge/platform-macOS%2014%2B-111827) ![Python](https://img.shields.io/badge/python-3.11%2B-3776ab) ![License](https://img.shields.io/badge/license-MIT-10b981) ![Languages](https://img.shields.io/badge/i18n-English%20%7C%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-6366f1)
+![Version](https://img.shields.io/badge/version-1.2.1-0ea5e9) ![Platform](https://img.shields.io/badge/platform-macOS%2014%2B-111827) ![Python](https://img.shields.io/badge/python-3.11%2B-3776ab) ![License](https://img.shields.io/badge/license-MIT-10b981) ![Languages](https://img.shields.io/badge/i18n-English%20%7C%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-6366f1)
 
 从支持远程 MCP 的客户端操作自己的 Mac。支持自动申请托管子域名、浏览器后台任务、桌面键鼠和截图、文件读写、应用脚本、宏、原生 GPU 流光 HUD、中英双语界面与人工接管。升级前请读 [变更日志](CHANGELOG_ZH.md)。
 

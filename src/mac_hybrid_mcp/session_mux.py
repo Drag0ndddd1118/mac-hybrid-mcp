@@ -344,6 +344,7 @@ class MultiAgentCoordinator:
         target_app: str = "",
         window_id: int | None = None,
         file_path: Path | str = "",
+        parent_session_id: str = "",
     ) -> dict[str, Any]:
         sid = normalize_session_token(session_id, fallback="local")
         now = self._clock()
@@ -360,9 +361,14 @@ class MultiAgentCoordinator:
                     "target_app": "",
                     "window_ids": set(),
                     "recent_files": deque(maxlen=8),
+                    "parent_session_id": "",
                 }
                 self._sessions[sid] = entry
             entry["last_seen_mono"] = now
+            if parent_session_id:
+                norm_parent = normalize_session_token(parent_session_id, fallback="")
+                if norm_parent and norm_parent != sid:
+                    entry["parent_session_id"] = norm_parent
             if tool_name:
                 entry["last_tool"] = str(tool_name)
             if target_app:
@@ -541,17 +547,36 @@ class MultiAgentCoordinator:
         now = self._clock()
         with self._lock:
             self._prune_locked(now)
+            claimed_parents = {
+                str(info.get("parent_session_id") or "")
+                for s_id, info in self._sessions.items()
+                if info.get("parent_session_id") and s_id != info.get("parent_session_id")
+            }
             peers: list[dict[str, Any]] = []
+            effective_active_count = 0
             for sid, info in sorted(self._sessions.items()):
+                in_fl = int(info.get("in_flight", 0))
+                w_ids = sorted(int(w) for w in info.get("window_ids", set()))
+                r_files = [Path(p).name for p in list(info.get("recent_files", ()))[-4:]]
+                if (
+                    sid != cur_sid
+                    and sid in claimed_parents
+                    and in_fl <= 0
+                    and not w_ids
+                    and not r_files
+                ):
+                    # 折叠仅用于派生 task_space 的闲置底层传输父会话，避免计入幽灵并发会话
+                    continue
+                effective_active_count += 1
                 item = {
                     "session_id": sid,
                     "is_self": sid == cur_sid,
-                    "in_flight": int(info.get("in_flight", 0)),
+                    "in_flight": in_fl,
                     "idle_sec": round(max(0.0, now - float(info.get("last_seen_mono", now))), 2),
                     "last_tool": str(info.get("last_tool") or ""),
                     "target_app": str(info.get("target_app") or ""),
-                    "window_ids": sorted(int(w) for w in info.get("window_ids", set())),
-                    "recent_files": [Path(p).name for p in list(info.get("recent_files", ()))[-4:]],
+                    "window_ids": w_ids,
+                    "recent_files": r_files,
                 }
                 if sid != cur_sid:
                     peers.append(item)
@@ -571,7 +596,7 @@ class MultiAgentCoordinator:
             ]
             return {
                 "current_session": cur_sid,
-                "active_session_count": len(self._sessions),
+                "active_session_count": effective_active_count,
                 "peer_session_count": len(peers),
                 "peer_sessions": peers,
                 "recent_file_leases": recent_leases,

@@ -26,6 +26,7 @@ from .ax_discovery import (
     is_background_helper_process,
     is_custom_drawn_bundle_path,
     is_custom_drawn_bundle_pid,
+    is_ios_on_mac_pid,
     is_custom_drawn_hid_app,
     is_stage_manager_parked_bounds,
     is_window_traffic_light_or_chrome,
@@ -185,6 +186,8 @@ class MacAXInspector:
 
     def get_focused_element_summary(self, pid: int, app_name: str) -> dict[str, Any] | None:
         if sys.platform != "darwin" or not pid or pid <= 0 or self.presence.is_privacy_shield_active():
+            return None
+        if is_ios_on_mac_pid(pid):
             return None
         try:
             self.security.check_app_inspection_allowed(app_name)
@@ -975,7 +978,7 @@ class MacAXInspector:
         has_batch = hasattr(AX, "AXUIElementCopyMultipleAttributeValues")
 
         def walk(el, depth: int, win_origin: tuple[float, float] | None):
-            if depth > 7 or len(raw_items) >= 240:
+            if depth > 12 or len(raw_items) >= 260:
                 return
             role = subrole = title = desc = pos = size = children = None
             if has_batch:
@@ -1045,9 +1048,14 @@ class MacAXInspector:
                 except Exception:
                     pass
 
-        for win in list(wins)[:3]:
+        for win in list(wins)[:4]:
             w_pt = self._unpack_pt(self._ax_copy_attr(win, AX.kAXPositionAttribute))
             walk(win, 0, w_pt)
+            sheets = self._ax_copy_attr(win, "AXSheets")
+            if sheets:
+                for sh in list(sheets)[:3]:
+                    sh_pt = self._unpack_pt(self._ax_copy_attr(sh, AX.kAXPositionAttribute)) or w_pt
+                    walk(sh, 0, sh_pt)
 
         self._ax_cache[cache_key] = (now, pid, raw_items)
         if include_ref:

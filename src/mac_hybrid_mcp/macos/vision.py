@@ -891,6 +891,7 @@ class MacVisionEngine:
         focus_from_logical: bool = False,
         snapshot_id: str = "",
         session_id: str = "",
+        allow_fullscreen_fallback: bool = False,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         eff_sid = resolve_effective_session_id(session_id)
@@ -942,6 +943,50 @@ class MacVisionEngine:
             with self._state_lock:
                 cached_meta = self._known_window_meta.get(stale_wid)
             eff_window_id = None
+
+            def _blocked_window_closed_payload(mode_tag: str, reason_msg: str) -> dict[str, Any]:
+                return {
+                    "ok": False,
+                    "unchanged": False,
+                    "window_closed": True,
+                    "stale_window_id": stale_wid,
+                    "visible_windows": self._safe_visible_windows_digest(),
+                    "window_capture_fallback": {
+                        "mode": mode_tag,
+                        "stale_window_id": stale_wid,
+                        "reason": reason_msg,
+                    },
+                    "capture_ms": round((time.perf_counter() - t0) * 1000, 1),
+                }
+
+            foreign_covering_app = ""
+            if cached_meta is not None and not allow_fullscreen_fallback:
+                cb_x, cb_y, cb_w, cb_h = cached_meta[0]
+                cached_app_low = str(cached_meta[1] or "").strip().lower()
+                if cached_app_low and cb_w > 0 and cb_h > 0:
+                    try:
+                        live_ws = self.ax.list_visible_windows(preserve_z_order=True)
+                        probe_cx = float(cb_x) + float(cb_w) / 2.0
+                        probe_cy = float(cb_y) + float(cb_h) / 2.0
+                        for lw in (live_ws or []):
+                            if lw.get("stage_manager_parked"):
+                                continue
+                            lx, ly = float(lw.get("x", 0)), float(lw.get("y", 0))
+                            lw_w, lw_h = float(lw.get("width", 0)), float(lw.get("height", 0))
+                            if lx <= probe_cx <= (lx + lw_w) and ly <= probe_cy <= (ly + lw_h):
+                                top_owner = str(lw.get("app") or "").strip()
+                                if top_owner and top_owner.lower() != cached_app_low:
+                                    foreign_covering_app = top_owner
+                                break
+                    except Exception:
+                        pass
+
+            if foreign_covering_app and not allow_fullscreen_fallback:
+                return _blocked_window_closed_payload(
+                    "blocked_foreign_window_privacy_guard",
+                    f"window_id {stale_wid} closed; region now exposes unrelated app {foreign_covering_app!r}",
+                )
+
             if cached_meta is not None:
                 cached_bounds, cached_app = cached_meta
                 try:
@@ -952,9 +997,21 @@ class MacVisionEngine:
                         all_displays=all_displays,
                         preserve_retina=preserve_retina,
                     )
+                    if (
+                        not allow_fullscreen_fallback
+                        and win_owner_app
+                        and cached_app
+                        and win_owner_app.strip().lower() != str(cached_app).strip().lower()
+                    ):
+                        return _blocked_window_closed_payload(
+                            "blocked_foreign_window_privacy_guard",
+                            f"window_id {stale_wid} closed; captured owner {win_owner_app!r} != {cached_app!r}",
+                        )
                     win_owner_app = win_owner_app or cached_app
                     window_fallback_meta = {"mode": "last_bounds_region", "stale_window_id": stale_wid, "region": list(cached_bounds), "reason": str(cap_err)}
-                except Exception:
+                except Exception as reg_err:
+                    if not allow_fullscreen_fallback:
+                        return _blocked_window_closed_payload("blocked_fullscreen_privacy_guard", f"{cap_err}; region fallback failed: {reg_err}")
                     eff_region = None
                     rgb, origin, win_owner_app = self._invoke_capture_rgb_and_meta(
                         window_id=None,
@@ -964,6 +1021,8 @@ class MacVisionEngine:
                     )
                     window_fallback_meta = {"mode": "full_screen", "stale_window_id": stale_wid, "reason": str(cap_err)}
             else:
+                if not allow_fullscreen_fallback:
+                    return _blocked_window_closed_payload("blocked_fullscreen_privacy_guard", str(cap_err))
                 eff_region = None
                 rgb, origin, win_owner_app = self._invoke_capture_rgb_and_meta(
                     window_id=None,

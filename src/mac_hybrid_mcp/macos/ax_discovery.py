@@ -260,6 +260,46 @@ _CUSTOM_DRAWN_FRAMEWORKS: tuple[str, ...] = (
 )
 
 _CUSTOM_BUNDLE_PID_CACHE: dict[int, bool] = {}
+_IOS_ON_MAC_PID_CACHE: dict[int, bool] = {}
+
+
+def is_ios_on_mac_bundle_path(bundle_path: Path | str | None) -> bool:
+    """检测 Apple Silicon 上运行的 iOS-on-Mac (Designed for iPhone/iPad, UIKitSystem Wrapper) 应用包。"""
+    if not bundle_path:
+        return False
+    p = Path(bundle_path)
+    p_low = str(p).replace("\\", "/").lower()
+    if "/wrapper/" in p_low and p_low.endswith(".app"):
+        return True
+    if (p / "WrappedBundle").exists() or (p / "Wrapper").is_dir():
+        return True
+    if p.suffix.lower() == ".app" and (p / "Info.plist").exists() and not (p / "Contents").exists():
+        return True
+    return False
+
+
+def is_ios_on_mac_pid(pid: int | None) -> bool:
+    """按 PID 检测并缓存进程是否为 iOS-on-Mac (UIKitSystem) 容器应用。"""
+    if sys.platform != "darwin" or not pid or int(pid) <= 0:
+        return False
+    ipid = int(pid)
+    if ipid in _IOS_ON_MAC_PID_CACHE:
+        return _IOS_ON_MAC_PID_CACHE[ipid]
+    detected = False
+    try:
+        import AppKit
+
+        rapp = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(ipid)
+        if rapp is not None:
+            burl = rapp.bundleURL()
+            bpath = str(burl.path() or "") if burl is not None else ""
+            eurl = rapp.executableURL()
+            epath = str(eurl.path() or "") if eurl is not None else ""
+            detected = is_ios_on_mac_bundle_path(bpath) or ("/wrapper/" in epath.lower())
+    except Exception:
+        detected = False
+    _IOS_ON_MAC_PID_CACHE[ipid] = detected
+    return detected
 
 
 def is_custom_drawn_bundle_path(bundle_path: Path | str | None) -> bool:

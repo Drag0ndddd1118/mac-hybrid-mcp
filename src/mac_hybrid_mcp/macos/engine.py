@@ -224,17 +224,30 @@ class MacGUIEngine:
         if front_app and not self.security.is_sensitive_window(top):
             try:
                 _, ax_els = self.ax.collect_ui_elements(front_app, include_ref=False, use_cache=True)
-                interactive = [
-                    {
+                allowed_roles = ("AXButton", "AXRadioButton", "AXTab", "AXCheckBox", "AXTextField", "AXPopUpButton", "AXMenuButton")
+                wx = float(top.get("x", 0) or 0)
+                wy = float(top.get("y", 0) or 0)
+                ww = float(top.get("width", 0) or 0)
+                wh = float(top.get("height", 0) or 0)
+                has_bounds = ww > 0 and wh > 0
+                all_candidates: list[dict[str, Any]] = []
+                in_viewport: list[dict[str, Any]] = []
+                for el in (ax_els or []):
+                    if not el.get("title") or el.get("role") not in allowed_roles:
+                        continue
+                    cx, cy = el.get("center_x"), el.get("center_y")
+                    entry = {
                         "role": el.get("role"),
                         "title": el.get("title"),
-                        "x": el.get("center_x"),
-                        "y": el.get("center_y"),
+                        "x": cx,
+                        "y": cy,
                     }
-                    for el in (ax_els or [])
-                    if el.get("title")
-                    and el.get("role") in ("AXButton", "AXRadioButton", "AXTab", "AXCheckBox", "AXTextField", "AXPopUpButton", "AXMenuButton")
-                ][:16]
+                    all_candidates.append(entry)
+                    if not has_bounds or cx is None or cy is None:
+                        in_viewport.append(entry)
+                    elif (wx - 12.0) <= float(cx) <= (wx + ww + 12.0) and (wy - 12.0) <= float(cy) <= (wy + wh + 12.0):
+                        in_viewport.append(entry)
+                interactive = (in_viewport if in_viewport else all_candidates)[:20]
                 if interactive:
                     out["interactive_elements"] = interactive
             except Exception:
@@ -469,7 +482,8 @@ class MacGUIEngine:
         actions = [normalize_mac_action(a) for a in (actions or [])]
         interactive_types = {
             "click", "click_text", "click_ui", "click_mark", "double_click", "right_click",
-            "drag", "move", "paste", "set_text", "paste_file", "type", "press", "key", "hotkey", "scroll",
+            "long_press", "drag", "mouse_down", "mouse_up", "move", "paste", "set_text", "paste_file",
+            "type", "press", "key", "hotkey", "scroll",
         }
         cur_app = str(init_app or "")
         for a in actions:
@@ -883,16 +897,29 @@ class MacGUIEngine:
                                 "force_foreground": force_fg,
                             }
                             import inspect as _insp
-                            if "reference_window_origin" in _insp.signature(self.input.click).parameters:
+                            _click_params = _insp.signature(self.input.click).parameters
+                            if "reference_window_origin" in _click_params:
                                 click_kw["reference_window_origin"] = ref_origin
-                            sig_before_c = self.vision.capture_window_frame_signature(eff_click_wid) if eff_click_wid else None
+                            if a.get("hold_ms") is not None and "hold_ms" in _click_params:
+                                click_kw["hold_ms"] = int(a["hold_ms"])
+                            if a.get("drag_duration_ms") is not None and "drag_duration_ms" in _click_params:
+                                click_kw["drag_duration_ms"] = int(a["drag_duration_ms"])
+                            verify_vis = (a.get("verify_visual") is not False) and not a.get("drag_to") and not a.get("hold_ms")
+                            sig_before_c = (self.vision.capture_window_frame_signature(eff_click_wid) if (eff_click_wid and verify_vis) else None)
                             mode_used = self.input.click(x, y, **click_kw)
                             auto_escalated_c = False
                             frame_ratio_c = -1.0
-                            if sig_before_c is not None and eff_click_wid:
+                            if verify_vis and sig_before_c is not None and eff_click_wid:
                                 time.sleep(0.055)
                                 sig_after_c = self.vision.capture_window_frame_signature(eff_click_wid)
                                 frame_ratio_c = compute_frame_signature_change_ratio(sig_before_c, sig_after_c)
+                                if 0.0 <= frame_ratio_c < 0.0005 and (
+                                    mode_used.startswith("ax_") or mode_used == "unoccluded_silent_cursor_restored"
+                                ):
+                                    # 二次确认防弹窗慢启动误判（避免动画刚起步就在同一坐标补点误关新滑出的右上角按钮）
+                                    time.sleep(0.065)
+                                    sig_after_late = self.vision.capture_window_frame_signature(eff_click_wid)
+                                    frame_ratio_c = compute_frame_signature_change_ratio(sig_before_c, sig_after_late)
                                 if 0.0 <= frame_ratio_c < 0.0005 and (
                                     mode_used.startswith("ax_") or mode_used == "unoccluded_silent_cursor_restored"
                                 ):
@@ -1349,6 +1376,21 @@ class MacGUIEngine:
                             if found is None:
                                 raise TimeoutError(f"等待控件 {title!r} 超时（>{timeout_s:.1f}s）")
                             rec = {"index": i, "type": t, "ok": True, "title": found["title"], "x": found.get("center_x"), "y": found.get("center_y")}
+
+                        elif t in ("mouse_down", "mouse_up"):
+                            if "x" in a and "y" in a:
+                                mx, my = float(a["x"]), float(a["y"])
+                            else:
+                                raise ValueError(f"{t} 需提供 x, y 坐标")
+                            m_mode = self.input.mouse_button(
+                                mx,
+                                my,
+                                down=(t == "mouse_down"),
+                                button=str(a.get("button", "left")),
+                                hud=self.hud,
+                                target_pid=last_pid,
+                            )
+                            rec = {"index": i, "type": t, "ok": True, "x": mx, "y": my, "mode": m_mode}
 
                         elif t == "wait_ms":
                             time.sleep(max(0.0, min(30.0, float(a.get("ms", 0)) / 1000.0)))

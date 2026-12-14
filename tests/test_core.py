@@ -259,7 +259,7 @@ class TestMacHybridMCPv170(unittest.TestCase):
                 sys.modules[k] = v
 
     def test_release_version_and_builtin_provisioner_url(self):
-        self.assertEqual(__version__, "1.2.0")
+        self.assertEqual(__version__, "1.2.1")
         self.assertEqual(DEFAULT_PROVISIONER_URL, "https://mcp-claim.drag0ndddd.com")
         worker_js = (Path(__file__).resolve().parents[1] / "deploy" / "cloudflare-provisioner-worker.js")
         self.assertTrue(worker_js.is_file())

@@ -327,6 +327,8 @@ class MacInputController:
         raised_pids: set[int] | None = None,
         force_foreground: bool = False,
         reference_window_origin: tuple[int, int] | None = None,
+        hold_ms: int | None = None,
+        drag_duration_ms: int | None = None,
     ) -> str:
         import contextlib
         import Quartz
@@ -347,6 +349,7 @@ class MacInputController:
             and button == "left"
             and int(clicks) == 1
             and not drag_to
+            and not (hold_ms and int(hold_ms) > 0)
         ):
             bg_hit = ax_inspector.try_action_at_position_background(target_pid, x, y)
             if bg_hit:
@@ -399,30 +402,44 @@ class MacInputController:
 
             if drag_to:
                 dx, dy = float(drag_to[0]), float(drag_to[1])
-                if use_human:
+                if use_human and math.hypot(dx - x, dy - y) >= 2.0:
                     dx, dy = apply_target_micro_jitter(dx, dy)
                 self._failsafe(dx, dy)
                 ev = Quartz.CGEventCreateMouseEvent(src, down, pos, btn)
                 Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
-                time.sleep(truncated_gauss_delay(0.035, 0.01, 0.015, 0.065) if use_human else 0.008)
-                pts = (
-                    generate_bezier_trajectory(pos, (dx, dy))
-                    if use_human
-                    else [(x + (dx - x) * s / 12.0, y + (dy - y) * s / 12.0, 0.005) for s in range(1, 13)]
-                )
-                for ix, iy, dt in pts:
-                    self.presence.mark_synthetic_event((ix, iy))
-                    de = Quartz.CGEventCreateMouseEvent(src, drag_t, (ix, iy), btn)
-                    Quartz.CGEventPost(Quartz.kCGHIDEventTap, de)
-                    time.sleep(dt)
+                if math.hypot(dx - x, dy - y) < 1.5:
+                    step_hold = max(0.008, min(10.0, float(drag_duration_ms or 35) / 1000.0))
+                    time.sleep(step_hold)
+                else:
+                    time.sleep(truncated_gauss_delay(0.035, 0.01, 0.015, 0.065) if use_human else 0.008)
+                    step_dt = (
+                        max(0.003, min(0.25, float(drag_duration_ms) / 1000.0 / 12.0))
+                        if (drag_duration_ms is not None and float(drag_duration_ms) > 0)
+                        else 0.005
+                    )
+                    pts = (
+                        generate_bezier_trajectory(pos, (dx, dy))
+                        if (use_human and drag_duration_ms is None)
+                        else [(x + (dx - x) * s / 12.0, y + (dy - y) * s / 12.0, step_dt) for s in range(1, 13)]
+                    )
+                    for ix, iy, dt in pts:
+                        self.presence.mark_synthetic_event((ix, iy))
+                        de = Quartz.CGEventCreateMouseEvent(src, drag_t, (ix, iy), btn)
+                        Quartz.CGEventPost(Quartz.kCGHIDEventTap, de)
+                        time.sleep(dt)
                 self.presence.mark_synthetic_event((dx, dy))
                 ev_up = Quartz.CGEventCreateMouseEvent(src, up, (dx, dy), btn)
                 Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_up)
                 return
 
+            explicit_hold_s = (
+                max(0.01, min(10.0, float(hold_ms) / 1000.0))
+                if (hold_ms is not None and float(hold_ms) > 0)
+                else None
+            )
             n = max(1, int(clicks))
             for idx in range(1, n + 1):
-                hold_s = truncated_gauss_delay(0.052, 0.014, 0.028, 0.095) if use_human else 0.005
+                hold_s = explicit_hold_s if explicit_hold_s is not None else (truncated_gauss_delay(0.052, 0.014, 0.028, 0.095) if use_human else 0.005)
                 ev_d = Quartz.CGEventCreateMouseEvent(src, down, pos, btn)
                 Quartz.CGEventSetIntegerValueField(ev_d, Quartz.kCGMouseEventClickState, idx)
                 Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_d)
@@ -490,6 +507,43 @@ class MacInputController:
         with passthrough_cm:
             _do()
         return "foreground_humanized_bezier" if use_human else "foreground_direct"
+
+    def mouse_button(
+        self,
+        x: float,
+        y: float,
+        *,
+        down: bool,
+        button: str = "left",
+        hud: Any = None,
+        target_pid: int | None = None,
+    ) -> str:
+        import contextlib
+        import Quartz
+
+        self.presence.require_available()
+        op_name = "mouse_down" if down else "mouse_up"
+        self.security.check_mutation_allowed(f"{op_name} ({x}, {y})")
+        fx, fy = float(x), float(y)
+        self._failsafe(fx, fy)
+        if target_pid:
+            self._ensure_pid_frontmost(target_pid)
+        src = self.presence.get_mcp_event_source()
+        if button == "right":
+            ev_type, btn = (Quartz.kCGEventRightMouseDown if down else Quartz.kCGEventRightMouseUp), Quartz.kCGMouseButtonRight
+        else:
+            ev_type, btn = (Quartz.kCGEventLeftMouseDown if down else Quartz.kCGEventLeftMouseUp), Quartz.kCGMouseButtonLeft
+        passthrough_cm = hud.synthetic_passthrough_scope() if hud is not None else contextlib.nullcontext()
+        with passthrough_cm:
+            self.presence.mark_synthetic_event((fx, fy))
+            if down:
+                mv = Quartz.CGEventCreateMouseEvent(src, Quartz.kCGEventMouseMoved, (fx, fy), btn)
+                Quartz.CGEventPost(Quartz.kCGHIDEventTap, mv)
+                time.sleep(0.004)
+            ev = Quartz.CGEventCreateMouseEvent(src, ev_type, (fx, fy), btn)
+            Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventClickState, 1)
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+        return "foreground_mouse_down" if down else "foreground_mouse_up"
 
     def move(self, x: float, y: float, hud: Any = None) -> str:
         import contextlib
