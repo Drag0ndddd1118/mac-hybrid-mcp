@@ -1724,11 +1724,22 @@ class TestMacHybridMCPv170(unittest.TestCase):
             client_label="Google Gemini",
             callback_host="gemini.google.com",
             host_label="MacStudio",
+            lang="zh",
         )
         self.assertIn("prefers-color-scheme: dark", html_out)
         self.assertIn("Google Gemini 请求连接 MacStudio", html_out)
         self.assertIn("回调域 · gemini.google.com", html_out)
         self.assertIn('id="pw-toggle"', html_out)
+
+        html_out_en = auth_mod.render_login_page(
+            "req_demo_123",
+            client_label="Google Gemini",
+            callback_host="gemini.google.com",
+            host_label="MacStudio",
+            lang="en",
+        )
+        self.assertIn("Google Gemini wants to connect to MacStudio", html_out_en)
+        self.assertIn("Callback · gemini.google.com", html_out_en)
 
     def test_v121_tunnel_env_token_hiding_from_ps_aux_and_hud_warmup(self):
         cf_cmd, cf_env = prepare_named_cloudflare_command_and_env(
