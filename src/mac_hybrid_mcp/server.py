@@ -62,6 +62,7 @@ from .session_mux import (
     bind_session_id,
     resolve_effective_session_id,
 )
+from .terminal import SandboxedTerminalRunner
 
 from .server_http import (
     BearerBruteForceGuardASGI,
@@ -131,7 +132,9 @@ class RuntimeContainer:
             profile=config.security_profile,
             touch_id_approval=config.touch_id_approval,
             privacy_redact=config.privacy_redact,
+            allow_terminal_app=config.allow_terminal_app,
         )
+        self.terminal = SandboxedTerminalRunner(config, self.security)
         self.multi_agent = MultiAgentCoordinator()
         self.presence = PresenceCoordinator(
             idle_threshold_sec=config.idle_threshold_sec,

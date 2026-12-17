@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ctypes
 import fnmatch
+import re
+import shlex
 import sys
 import threading
 from pathlib import Path
@@ -12,6 +14,12 @@ from typing import Any, Iterable
 import numpy as np
 
 from .browser_v126_ext import is_cloud_storage_write_allowed
+
+BLOCKED_TERMINAL_GUI_APPS: tuple[str, ...] = (
+    "terminal",
+    "终端",
+    "com.apple.terminal",
+)
 
 BLOCKED_APPS_STANDARD: tuple[str, ...] = (
     "terminal",
@@ -43,6 +51,45 @@ BLOCKED_APPS_STANDARD: tuple[str, ...] = (
     "com.apple.systempreferences",
     "activity monitor",
     "活动监视器",
+)
+
+BLOCKED_TERMINAL_COMMANDS: frozenset[str] = frozenset({
+    "sudo", "su", "doas", "dscl", "passwd", "chroot", "visudo",
+    "launchctl", "tccutil", "csrutil", "spctl", "nvram", "pmset",
+    "systemsetup", "networksetup", "pfctl", "defaults", "security",
+    "osascript", "open", "pbpaste", "pbcopy", "screencapture",
+    "diskutil", "mkfs", "dd", "shutdown", "reboot", "halt",
+    "killall", "pkill", "crontab", "at",
+})
+
+TERMINAL_SENSITIVE_PATH_RE = re.compile(
+    r"(?:^|[/\s\"'=:(])(?:"
+    r"\.ssh|\.gnupg|\.aws|\.kube|\.gcloud|\.mac-hybrid-mcp|keychains|"
+    r"\.oauth_state(?:\.json)?|\.git-credentials|\.netrc|\.npmrc|\.pypirc|"
+    r"\.zshrc|\.bashrc|\.bash_profile|\.zprofile|\.profile|\.gitconfig|"
+    r"id_rsa|id_ed25519|id_ecdsa|id_dsa|authorized_keys|known_hosts|"
+    r"/etc/shadow|/etc/master\.passwd"
+    r")(?:$|[/\s\"':;)|&])",
+    re.IGNORECASE,
+)
+
+TERMINAL_SENSITIVE_EXT_RE = re.compile(
+    r"(?:^|[/\s\"'=])[^\s/\"']+\.(?:pem|key|p12|pfx|kdbx|keychain(?:-db)?)(?:$|[\s\"':;)|&])",
+    re.IGNORECASE,
+)
+
+TERMINAL_ENV_SECRET_RE = re.compile(
+    r"(?:^|[/\s\"'=])\.env(?:\.[A-Za-z0-9_.-]+)?(?:$|[\s\"':;)|&])",
+    re.IGNORECASE,
+)
+
+TERMINAL_SECRET_OUTPUT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"mcp_sk_[A-Za-z0-9_-]{12,}"), "[REDACTED_MCP_TOKEN]"),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"), "[REDACTED_PRIVATE_KEY]"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"), "[REDACTED_GITHUB_TOKEN]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
+    (re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}\b"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{25,}\b"), "[REDACTED_GOOGLE_KEY]"),
 )
 
 PRIVACY_WINDOW_OWNERS: tuple[str, ...] = (
@@ -161,10 +208,17 @@ def request_touch_id_approval(reason: str, timeout_sec: float = 30.0) -> bool:
 class SecurityGateway:
     """统一校验所有 GUI 动作、应用激活、敏感文件读写/上传沙盒、单窗口拍摄权限与像素级 Z-Order 敏感区域遮罩。"""
 
-    def __init__(self, profile: str = "standard", touch_id_approval: bool = False, privacy_redact: bool = True):
+    def __init__(
+        self,
+        profile: str = "standard",
+        touch_id_approval: bool = False,
+        privacy_redact: bool = True,
+        allow_terminal_app: bool = False,
+    ):
         self.profile = profile.lower()
         self.touch_id_approval = touch_id_approval
         self.privacy_redact = privacy_redact
+        self.allow_terminal_app = bool(allow_terminal_app)
 
     @staticmethod
     def is_sensitive_window(w: dict[str, Any]) -> bool:
@@ -185,14 +239,28 @@ class SecurityGateway:
         if self.profile == "readonly":
             raise SecurityViolationError(f"当前处于 readonly 只读安全模式，已拦截写操作/控制动作：{action_desc}")
 
+    @staticmethod
+    def _is_apple_terminal_app(norm_app: str) -> bool:
+        return norm_app in BLOCKED_TERMINAL_GUI_APPS
+
     def check_app_inspection_allowed(self, app_name: str) -> None:
         if self.profile == "unrestricted":
             return
         norm = (app_name or "").strip().lower()
         if not norm:
             return
+        if self.allow_terminal_app and self._is_apple_terminal_app(norm):
+            return
         for blocked in (*PRIVACY_WINDOW_OWNERS, *BLOCKED_APPS_STANDARD):
             if norm == blocked or blocked in norm:
+                if self._is_apple_terminal_app(norm) or blocked in BLOCKED_TERMINAL_GUI_APPS:
+                    if self.touch_id_approval and request_touch_id_approval(f"AI 请求操作终端应用「{app_name}」"):
+                        return
+                    raise SecurityViolationError(
+                        f"隐私沙盒拦截：标准模式下默认禁止通过 GUI 操控终端应用 '{app_name}'。"
+                        "请优先使用受控终端工具 run_terminal_command（默认仅限 workspace 目录执行）；"
+                        "如确需 GUI 终端可配置 MCP_ALLOW_TERMINAL_APP=true。"
+                    )
                 if self.touch_id_approval and request_touch_id_approval(f"AI 请求读取敏感应用「{app_name}」界面结构"):
                     return
                 raise SecurityViolationError(
@@ -296,6 +364,170 @@ class SecurityGateway:
                 f"安全沙盒拦截：禁止向浏览器上传沙盒目录以外的本地文件 '{rp}'（仅允许上传 {list(allowed_roots.keys())} 内的文件）"
             )
         return self.check_sensitive_file_access(rp, operation="upload")
+
+    @staticmethod
+    def _is_within_any_root(candidate: Path, roots: Iterable[Path]) -> bool:
+        try:
+            rc = candidate.expanduser().resolve()
+        except OSError:
+            return False
+        for root_dir in roots:
+            try:
+                rr = root_dir.expanduser().resolve()
+            except OSError:
+                continue
+            if rc == rr or rr in rc.parents:
+                return True
+        return False
+
+    @classmethod
+    def _extract_segment_commands(cls, command: str) -> list[str]:
+        cmds: list[str] = []
+        chunks = [command]
+        for inner_cmd, inner_bt in re.findall(r"\$\(([^)]+)\)|`([^`]+)`", command):
+            sub = inner_cmd or inner_bt
+            if sub:
+                chunks.append(sub)
+        for chunk in chunks:
+            for seg in re.split(r"(?:&&|\|\||;|\||\n|&)", chunk):
+                s = seg.strip()
+                if not s:
+                    continue
+                try:
+                    tokens = shlex.split(s, posix=True)
+                except ValueError:
+                    tokens = s.split()
+                i = 0
+                while i < len(tokens):
+                    tok = tokens[i]
+                    if "=" in tok and not tok.startswith(("=", "-", "/", ".")) and tok.split("=", 1)[0].isidentifier():
+                        i += 1
+                        continue
+                    if tok in ("env", "command", "time", "nice", "nohup", "builtin"):
+                        i += 1
+                        continue
+                    cmds.append(Path(tok).name.lower())
+                    break
+        return cmds
+
+    def check_terminal_command_allowed(
+        self,
+        command: str,
+        cwd: Path,
+        allowed_roots: dict[str, Path],
+        allowed_commands: Iterable[str] = (),
+    ) -> Path:
+        clean_cmd = str(command or "").strip()
+        if not clean_cmd:
+            raise ValueError("终端命令不能为空")
+        if len(clean_cmd) > 8192:
+            raise ValueError("终端命令过长（上限 8192 字符）")
+
+        self.check_mutation_allowed("run terminal command")
+        root_paths = [p.expanduser().resolve() for p in allowed_roots.values()]
+        resolved_cwd = cwd.expanduser().resolve()
+        if self.profile != "unrestricted":
+            if not root_paths or not self._is_within_any_root(resolved_cwd, root_paths):
+                raise SecurityViolationError(
+                    f"安全沙盒拦截：终端工作目录 '{resolved_cwd}' 越出授权目录（当前允许：{sorted(allowed_roots.keys())}）"
+                )
+
+            if re.search(r"(?:^|[\s\"'=:(])~(?:$|[/\s\"':;)|&])", clean_cmd) or re.search(r"\$\{?\s*HOME\s*\}?", clean_cmd):
+                raise SecurityViolationError("安全沙盒拦截：终端命令禁止引用用户主目录 `~` 或 `$HOME`")
+
+            if TERMINAL_SENSITIVE_PATH_RE.search(clean_cmd) or TERMINAL_SENSITIVE_EXT_RE.search(clean_cmd):
+                raise SecurityViolationError("安全沙盒拦截：终端命令禁止访问敏感凭据、SSH 私钥或 Shell 配置文件")
+
+            for env_m in TERMINAL_ENV_SECRET_RE.finditer(clean_cmd):
+                if ".env.example" not in env_m.group(0).lower():
+                    raise SecurityViolationError("安全沙盒拦截：终端命令禁止读取或修改 `.env` 密钥文件")
+
+            allowed_sys_prefixes = (
+                "/usr/bin",
+                "/bin",
+                "/usr/sbin",
+                "/sbin",
+                "/usr/local",
+                "/opt/homebrew",
+                "/system",
+                "/applications/xcode.app",
+                "/dev/null",
+                "/dev/stdin",
+                "/dev/stdout",
+                "/dev/stderr",
+            )
+            restricted_abs_prefixes = (
+                "/users",
+                "/volumes",
+                "/private",
+                "/etc",
+                "/var",
+                "/library",
+                "/tmp",
+                "/home",
+                "/root",
+            )
+            for abs_path in re.findall(r"(?:^|[\s\"'=:(])(/[^\s\"';|&)>`]*)", clean_cmd):
+                low_abs = abs_path.lower()
+                if any(low_abs == p or low_abs.startswith(p + "/") for p in allowed_sys_prefixes):
+                    continue
+                is_restricted_prefix = (
+                    low_abs == "/"
+                    or any(low_abs == p or low_abs.startswith(p + "/") for p in restricted_abs_prefixes)
+                )
+                cand_abs = Path(abs_path)
+                if (is_restricted_prefix or cand_abs.exists() or (cand_abs.parent != Path("/") and cand_abs.parent.exists())) and not self._is_within_any_root(cand_abs, root_paths):
+                    raise SecurityViolationError(
+                        f"安全沙盒拦截：终端命令引用了授权根目录以外的路径 '{abs_path}'"
+                    )
+
+            containing_roots = [r for r in root_paths if resolved_cwd == r or r in resolved_cwd.parents]
+            for rel_tok in re.findall(r"[^\s\"';|&)>`]*\.\.[^\s\"';|&)>`]*", clean_cmd):
+                if not self._is_within_any_root(resolved_cwd / rel_tok, containing_roots or root_paths):
+                    raise SecurityViolationError(
+                        f"安全沙盒拦截：终端命令包含越出授权目录的相对路径 '{rel_tok}'"
+                    )
+
+            if re.search(r"\b(?:curl|wget)\b[^|\n]*\|\s*(?:ba|z|da|k)?sh\b", clean_cmd, re.IGNORECASE):
+                raise SecurityViolationError("安全沙盒拦截：禁止通过管道直接执行远程下载脚本")
+
+            if re.search(r"\brm\b[^\n;&|]*(?:\s+-[a-zA-Z]*[rR][a-zA-Z]*\s+|\s+/\s*$|\s+/\*)", clean_cmd):
+                for rm_target in re.findall(r"(?:^|\s)(/[^\s\"';|&]*)", clean_cmd):
+                    if rm_target == "/" or not self._is_within_any_root(Path(rm_target), root_paths):
+                        raise SecurityViolationError(f"安全沙盒拦截：禁止在授权目录外执行递归删除 '{rm_target}'")
+
+            if re.search(r"\b(?:eval|exec)\s+", clean_cmd):
+                raise SecurityViolationError("安全沙盒拦截：终端命令禁止使用 `eval` / `exec` 动态逃逸执行")
+
+            seg_cmds = self._extract_segment_commands(clean_cmd)
+            for cmd_name in seg_cmds:
+                if cmd_name in BLOCKED_TERMINAL_COMMANDS:
+                    raise SecurityViolationError(
+                        f"安全沙盒拦截：最小权限策略禁止终端执行高危/系统命令 '{cmd_name}'"
+                    )
+
+            wl = {str(c).strip().lower() for c in allowed_commands if str(c).strip()}
+            if wl:
+                builtins = {"cd", "echo", "printf", "pwd", "true", "false", "test", "[", "export"}
+                for cmd_name in seg_cmds:
+                    if cmd_name not in wl and cmd_name not in builtins:
+                        raise SecurityViolationError(
+                            f"安全沙盒拦截：命令 '{cmd_name}' 不在 MCP_TERMINAL_ALLOWED_COMMANDS 白名单内"
+                        )
+
+        return resolved_cwd
+
+    def redact_terminal_output(self, text: str, extra_secrets: Iterable[str] = ()) -> str:
+        out = str(text or "")
+        if not self.privacy_redact or not out:
+            return out
+        for sec in extra_secrets:
+            s = str(sec or "").strip()
+            if len(s) >= 8 and s in out:
+                out = out.replace(s, "[REDACTED_SECRET]")
+        for pat, repl in TERMINAL_SECRET_OUTPUT_PATTERNS:
+            out = pat.sub(repl, out)
+        return out
 
     def check_window_capture_allowed(self, win_meta: dict[str, Any]) -> None:
         if not self.privacy_redact:

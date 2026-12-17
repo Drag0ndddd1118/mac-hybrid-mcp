@@ -70,7 +70,7 @@ uv run --extra all mac-hybrid-mcp service install
 - **Multi-Browser & Multi-Drive Pipeline**: Isolated per-`(channel, profile)` CDP pools (Chrome, Edge, Arc, Brave, custom CDP URLs), Ego Lite multi-profile spaces, Safari single-transaction JXA, and multi-account CloudStorage discovery, incremental DOM diffs, same-origin rate-limited `fetch_json`, JPEG screenshots with 50ms Vision offline OCR, Retina `focus_point` zoom, Z-Order sensitive window masking, and pre-action `assert_text` safety locks.
 - **Built-in Macros**: Includes parameterized macros such as `im_safe_send`, `feishu_safe_jump`, and `web_api_get`. Always verify recipients and payloads before sending, submitting, or deleting.
 
-## 13 Micro-Kernel Tools & `skill://` Resources
+## 14 Micro-Kernel Tools & `skill://` Resources
 
 | Tool | Read-Only | Purpose |
 | :--- | :--- | :--- |
@@ -85,6 +85,7 @@ uv run --extra all mac-hybrid-mcp service install
 | `mac_fast_action` | No | Runs batched native GUI actions under a FIFO sliding focus lease, supporting `snapshot_id` clicks, `wait_for_text`, `assert_text` / `forbid_text` guards, and direct focus typing. |
 | `read_or_browse_path` | Yes | Lists allowed directories, extracts document text, or returns `[metadata + OCR JSON, JPEG image]` for images while blocking credential leaks. |
 | `write_workspace_file` | No | Writes text, `.xlsx`/`.docx`, or atomically copies/moves directories inside `MCP_Workspace` by default (supports `task_space` isolation and `expected_sha256` optimistic locking; extra write/move roots require explicit `MCP_WRITABLE_ROOTS` / independent `MCP_MOVABLE_ROOTS` opt-in). |
+| `run_terminal_command` | No | Executes non-interactive commands inside sandboxed `MCP_TERMINAL_ROOTS` (`workspace` only by default), blocking privilege escalation, Keychain/GUI escapes, `~`/`.ssh`/`.env` access, and stripping/redacting secrets. |
 | `request_user_handoff` | No | Opens a non-modal liquid-glass handoff capsule with privacy shield and warm-gold aura for logins/CAPTCHAs; returns `approved` only after explicit user confirmation. |
 | `get_runtime_and_presence_status` | No | Inspects or updates coexistence mode, tunnel health, focus lease queue, managed tabs, HUD state, and human-jitter settings. |
 

@@ -71,7 +71,7 @@ uv run --extra all mac-hybrid-mcp service install
 - 支持 JPEG、Vision OCR、Retina 局部放大、敏感窗口打码、截图坐标绑定和文字断言。打码可能遗漏，桌面自动化及应用脚本具有较高权限。
 - 内置 `im_safe_send`、`feishu_safe_jump`、`web_api_get` 等宏。发送、提交和删除前请核对目标与内容。
 
-## 13 个微内核工具与 `skill://` 原生资源一览
+## 14 个微内核工具与 `skill://` 原生资源一览
 
 | 工具名 | 只读工具 | 功能说明 |
 | :--- | :--- | :--- |
@@ -86,6 +86,7 @@ uv run --extra all mac-hybrid-mcp service install
 | `mac_fast_action` | 否 | 带多对话 FIFO 滑动焦点租约的双模式批量原生动作（支持 `snapshot_id` 精确点击、`wait_for_text`、`assert_text` / `forbid_text` 防误发锁与零剪贴板直写） |
 | `read_or_browse_path` | 是 | 在配置的读取目录中读取：传目录列文件，传文档提取文本，传图片返回 `[元数据+OCR摘要JSON, JPEG图像]` 双块结构（对称拦截敏感凭据） |
 | `write_workspace_file` | 否 | 默认仅向 `MCP_Workspace` 工作区写入文本、`.xlsx` / `.docx` 或复制目录（支持 `task_space` 隔离与 `expected_sha256` 乐观锁；其他目录默认只读，需通过 `MCP_WRITABLE_ROOTS` / `MCP_MOVABLE_ROOTS` 显式授权） |
+| `run_terminal_command` | 否 | 在受控工作目录沙盒（默认仅 `workspace`，可用 `MCP_TERMINAL_ROOTS` 调整）内后台执行终端命令；拦截 `~`/`.ssh`/`.env`/提权/钥匙串与系统命令，自动剥离并脱敏密钥 |
 | `request_user_handoff` | 否 | 非模态极简灵动胶囊接力：开启隐私护盾与暖香槟金流光呼吸提醒，离线监听密码框完成、URL 跳转或松手后返回 ready，只有明确点击继续才返回 approved |
 | `get_runtime_and_presence_status` | 否 | 查看或动态切换人机共存模式、公网隧道状态、物理焦点租约队列、托管浏览器标签统计、视觉 HUD 与拟人微抖动开关 |
 

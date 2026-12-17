@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mac-hybrid-mcp"
-version = "1.2.1"
+version = "1.2.2"
 description = "Remote MCP for macOS with automatic subdomains, browser and desktop tools, task coordination and human handoff."
 readme = "README.md"
 license = { text = "MIT" }

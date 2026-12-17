@@ -150,7 +150,7 @@ async def smoke(path: Path, quick=False):
                     json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
                 )
             )
-            assert len(listing["tools"]) == 13
+            assert len(listing["tools"]) == 14
 
             async def call(name, args, num):
                 answer = result(

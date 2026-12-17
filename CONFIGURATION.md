@@ -80,6 +80,11 @@ Configuration is loaded from `~/.mac-hybrid-mcp/.env` (`0600` permissions) by de
 | `MCP_WORKSPACE_DIR` | 自动探测 `MCP_Workspace` | 默认创作输出目录（未指定时优先云盘 `MCP_Workspace`，否则 `~/MCP_Workspace`） / Primary writable workspace path |
 | `MCP_WRITABLE_ROOTS` | `workspace` | `standard` 档位下允许写入的根目录白名单（逗号分隔，如 `workspace,drive,downloads`） / Allowed writable sandbox roots |
 | `MCP_MOVABLE_ROOTS` | `workspace` | 允许 `move_source=True` 删除源文件的根目录白名单（独立于写入权限单独授权） / Roots permitted as move/delete sources |
+| `MCP_ALLOW_TERMINAL` | `true` | 启用受控沙盒终端命令工具 `run_terminal_command`（`readonly` 档位自动禁用） / Enable sandboxed `run_terminal_command` tool |
+| `MCP_TERMINAL_ROOTS` | `workspace` | 允许 `run_terminal_command` 执行的工作目录根白名单（默认仅 `workspace`） / Allowed working directory roots for `run_terminal_command` |
+| `MCP_ALLOW_TERMINAL_APP` | `false` | 仅放行 Apple `Terminal.app` GUI 操控（其余终端与密码库仍拦截） / Allow GUI control of Apple `Terminal.app` only |
+| `MCP_TERMINAL_ALLOWED_COMMANDS` | 空 / Empty | 可选终端命令白名单（逗号分隔命令名，留空则仅使用内置安全拦截策略） / Optional command basename allowlist |
+| `MCP_TERMINAL_MAX_TIMEOUT_SEC` | `300` | `run_terminal_command` 单次最长超时秒数（5–600） / Maximum timeout in seconds for `run_terminal_command` |
 | `MCP_ALLOW_REMOTE_RESUME` | `false` | 是否允许远端 HTTP 请求直接解除本机手动暂停或物理接管 / Allow remote HTTP `resume=True` to clear local pause |
 | `MCP_EXTRA_BROWSE_ROOTS` | 空 / Empty | 额外挂载的受控目录：`alias1=/path/one,alias2=~/dir`（兼容 `MCP_EXTRA_READ_ROOTS`） / Additional named sandbox browse roots |
 | `MCP_APP_ALIASES` | 空 / Empty | 自定义应用别名组（分号分隔组，竖线分隔同组别名）：`alias\|App Name\|com.example.app` / Extra app alias equivalence groups |

@@ -191,6 +191,11 @@ class AppConfig:
     security_profile: str = "standard"
     touch_id_approval: bool = False
     privacy_redact: bool = True
+    allow_terminal: bool = True
+    allow_terminal_app: bool = False
+    terminal_roots: set[str] = field(default_factory=lambda: {"workspace"})
+    terminal_allowed_commands: list[str] = field(default_factory=list)
+    terminal_max_timeout_sec: int = 300
 
     workspace_dir: Path = field(default_factory=lambda: Path.home() / "MCP_Workspace")
     browse_roots: dict[str, Path] = field(default_factory=dict)
@@ -269,6 +274,15 @@ class AppConfig:
             sec_profile = "standard"
         touch_id = os.environ.get("MCP_TOUCH_ID_APPROVAL", "false").lower() in ("1", "true", "yes")
         privacy_redact = os.environ.get("MCP_PRIVACY_REDACT", "true").lower() not in ("0", "false", "no")
+        allow_terminal = os.environ.get("MCP_ALLOW_TERMINAL", "true").lower() not in ("0", "false", "no", "off")
+        allow_terminal_app = os.environ.get("MCP_ALLOW_TERMINAL_APP", "false").lower() in ("1", "true", "yes", "on")
+        terminal_roots = parse_root_allowlist(os.environ.get("MCP_TERMINAL_ROOTS", ""), default={"workspace"})
+        terminal_allowed_commands = [
+            c.strip().lower()
+            for c in os.environ.get("MCP_TERMINAL_ALLOWED_COMMANDS", "").split(",")
+            if c.strip()
+        ]
+        terminal_max_timeout_sec = max(5, min(600, int(os.environ.get("MCP_TERMINAL_MAX_TIMEOUT_SEC", "300"))))
 
         drive_root, extra_cloud_roots = discover_all_cloud_drive_roots()
         ws_env = os.environ.get("MCP_WORKSPACE_DIR", "").strip()
@@ -347,6 +361,11 @@ class AppConfig:
             security_profile=sec_profile,
             touch_id_approval=touch_id,
             privacy_redact=privacy_redact,
+            allow_terminal=allow_terminal,
+            allow_terminal_app=allow_terminal_app,
+            terminal_roots=terminal_roots,
+            terminal_allowed_commands=terminal_allowed_commands,
+            terminal_max_timeout_sec=terminal_max_timeout_sec,
             workspace_dir=workspace_dir,
             browse_roots=roots,
             writable_roots=parse_root_allowlist(os.environ.get("MCP_WRITABLE_ROOTS", ""), default={"workspace"}),

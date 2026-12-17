@@ -259,7 +259,7 @@ class TestMacHybridMCPv170(unittest.TestCase):
                 sys.modules[k] = v
 
     def test_release_version_and_builtin_provisioner_url(self):
-        self.assertEqual(__version__, "1.2.1")
+        self.assertEqual(__version__, "1.2.2")
         self.assertEqual(DEFAULT_PROVISIONER_URL, "https://mcp-claim.drag0ndddd.com")
         worker_js = (Path(__file__).resolve().parents[1] / "deploy" / "cloudflare-provisioner-worker.js")
         self.assertTrue(worker_js.is_file())
@@ -2177,7 +2177,7 @@ class TestMacHybridMCPv170(unittest.TestCase):
                 with mock.patch.dict(os.environ, {"MCP_HUD": "false"}, clear=False):
                     cfg = AppConfig.load(Path(td))
                 container = srv_mod.RuntimeContainer(cfg)
-                self.assertEqual(len(container.mcp.registered_tools), 13)
+                self.assertEqual(len(container.mcp.registered_tools), 14)
                 self.assertEqual(len(container.mcp.registered_resources), 2)
 
     def test_web_ai_multi_platform_oauth_whitelist_out_of_the_box(self):

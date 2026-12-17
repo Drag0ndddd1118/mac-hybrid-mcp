@@ -1,4 +1,4 @@
-"""13 个核心 MCP 工具声明、统一会话命名空间绑定、人机共存参数原子校验与双块视觉输出注册模块。"""
+"""14 个核心 MCP 工具声明、统一会话命名空间绑定、人机共存参数原子校验与双块视觉输出注册模块。"""
 
 from __future__ import annotations
 import contextlib
@@ -223,6 +223,11 @@ def register_mcp_tools(
                 "human_jitter": self.gui.human_jitter,
                 "security_profile": self.security.profile,
                 "privacy_redact": self.security.privacy_redact,
+                "terminal": {
+                    "enabled": bool(getattr(self.config, "allow_terminal", True)) and self.security.profile != "readonly",
+                    "roots": sorted(getattr(self.config, "terminal_roots", {"workspace"}) or {"workspace"}),
+                    "gui_app_allowed": bool(getattr(self.config, "allow_terminal_app", False)),
+                },
                 "browser": self.browser.capabilities_status(),
                 "builtin_fast_macros": [m["name"] for m in self.pipeline.list_macros() if m.get("builtin")],
                 "pro_app_skills_available": [s["skill"] for s in self.app_bridge.list_skills()["skills"]],
@@ -464,6 +469,7 @@ def register_mcp_tools(
         last_exec_app = first_app
         stick_excl, stick_sec = False, 0.0
         payload_out: dict[str, Any] = {}
+        snap: dict[str, Any] | None = None
         try:
             with self.multi_agent.begin_tool_call(eff_sid, "mac_fast_action", target_app=first_app), self.presence.prevent_idle_sleep_scope():
                 with bind_session_id(eff_sid):
@@ -473,17 +479,17 @@ def register_mcp_tools(
                             if hasattr(self.gui, "_batch_needs_visual_exclusive")
                             else (False, "")
                         )
+                        real_pre_app = (
+                            self.gui._resolve_real_hud_app_name(pre_app or first_app)
+                            if (pre_excl and hasattr(self.gui, "_resolve_real_hud_app_name"))
+                            else ((pre_app or first_app) if pre_excl else "")
+                        )
                         if pre_excl and self.presence.is_visual_exclusive_auto_enabled():
                             was_vx = self.presence.is_visual_exclusive_active()
                             saved_pid = (
                                 self.gui.ax.get_frontmost_app_pid()
                                 if (self.presence.is_user_active() and not was_vx and hasattr(self.gui, "ax"))
                                 else None
-                            )
-                            real_pre_app = (
-                                self.gui._resolve_real_hud_app_name(pre_app or first_app)
-                                if hasattr(self.gui, "_resolve_real_hud_app_name")
-                                else (pre_app or first_app)
                             )
                             if self.presence.begin_or_extend_visual_exclusive(
                                 app_name=real_pre_app or pre_app or first_app,
@@ -1055,3 +1061,50 @@ def register_mcp_tools(
             {"timeout_sec": timeout_sec, "resumed_by": res.get("resumed_by", ""), "session_id": eff_sid},
         )
         return fast_dumps(res, indent=True)
+
+    @mcp.tool(**_tool_kw("Run Sandboxed Terminal Command", _ACT_LOCAL))
+    @guarded
+    def run_terminal_command(
+        command: str,
+        root: str = "workspace",
+        rel_cwd: str = "",
+        timeout_sec: int = 60,
+        max_output_chars: int = 20000,
+        task_space: str = "",
+    ) -> str:
+        """在受限沙盒工作目录（默认仅 `workspace`）内后台执行终端命令（禁止越界访问 `~` / `.ssh` / `.env` / 系统提权或钥匙串操作，自动剥离与脱敏密钥），无需激活 GUI Terminal。"""
+        eff_sid = resolve_effective_session_id(task_space)
+        try:
+            with self.multi_agent.begin_tool_call(eff_sid, "run_terminal_command", target_app="终端"), self.presence.prevent_idle_sleep_scope():
+                with bind_session_id(eff_sid):
+                    with self.hud.activity_scope("终端命令", lambda: self.presence.is_visual_exclusive_active(), session_id=eff_sid):
+                        res = self.terminal.run_command(
+                            command=command,
+                            root=root,
+                            rel_cwd=rel_cwd,
+                            timeout_sec=timeout_sec,
+                            max_output_chars=max_output_chars,
+                            task_space=task_space,
+                        )
+            self.audit.record(
+                "run_terminal_command",
+                "background_shell",
+                bool(res.get("ok")),
+                {
+                    "root": root,
+                    "rel_cwd": rel_cwd,
+                    "command": str(command or "")[:200],
+                    "exit_code": res.get("exit_code"),
+                    "session_id": eff_sid,
+                },
+            )
+            return fast_dumps(res, indent=True)
+        except Exception as e:
+            self.audit.record(
+                "run_terminal_command",
+                "background_shell",
+                False,
+                {"root": root, "rel_cwd": rel_cwd, "command": str(command or "")[:200], "session_id": eff_sid},
+                str(e),
+            )
+            return fast_dumps({"ok": False, "error": str(e)})
